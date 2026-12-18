@@ -16,6 +16,7 @@
 #define __VEREMIVNDN_NEIGHBORINDEX_H
 
 #include <omnetpp.h>
+#include <algorithm>
 #include <cmath>
 #include <unordered_map>
 #include <unordered_set>
@@ -24,6 +25,16 @@
 using namespace omnetpp;
 
 namespace veremivndn {
+
+// The one radio range of the scenario: the network-level parameter
+// `communicationRange`, which the feature extractor also reads. Vehicles and
+// RSUs use it for every transmission, so links are symmetric.
+inline double networkCommRange() {
+    cModule *net = getSimulation()->getSystemModule();
+    if (net && net->hasPar("communicationRange"))
+        return net->par("communicationRange").doubleValue();
+    throw cRuntimeError("network parameter communicationRange is not set");
+}
 
 class NeighborIndex {
   public:
@@ -74,9 +85,13 @@ class NeighborIndex {
         const double r2 = range * range;
         const int cx = (int)std::floor(x / cellSize);
         const int cy = (int)std::floor(y / cellSize);
+        // Visit as many rings of cells as the range needs. With one ring, a
+        // range larger than the cell size was silently truncated to it.
+        const int rings = std::max(1, (int)std::ceil(range / cellSize));
+        const size_t first = out.size();
         int n = 0;
-        for (int dx = -1; dx <= 1; ++dx) {
-            for (int dy = -1; dy <= 1; ++dy) {
+        for (int dx = -rings; dx <= rings; ++dx) {
+            for (int dy = -rings; dy <= rings; ++dy) {
                 auto cit = cells.find(key(cx + dx, cy + dy));
                 if (cit == cells.end()) continue;
                 for (int id : cit->second) {
@@ -91,6 +106,10 @@ class NeighborIndex {
                 }
             }
         }
+        // Deterministic receiver order (hash-set iteration order is not
+        // portable, and it decides the order of per-receiver RNG draws).
+        std::sort(out.begin() + first, out.end(),
+                  [](const Entry *a, const Entry *b) { return a->host->getId() < b->host->getId(); });
         return n;
     }
 

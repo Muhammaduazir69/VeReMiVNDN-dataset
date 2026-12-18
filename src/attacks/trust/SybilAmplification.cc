@@ -1,189 +1,113 @@
 //
-// VeReMiVNDN - Sybil Amplification Attack Implementation
+// VeReMiVNDN - Sybil amplification
 //
 
 #include "SybilAmplification.h"
-#include <sstream>
+#include "../../vndn/node/VehicleController.h"
+#include <climits>
 
 namespace veremivndn {
 
 Define_Module(SybilAmplification);
 
-SybilAmplification::SybilAmplification()
-    : requestTimer(nullptr), requestsGenerated(0), currentIdentityIndex(0),
-      rng(std::random_device{}()), identityDist(0, 0) {}
-
-SybilAmplification::~SybilAmplification() {
-    cancelAndDelete(requestTimer);
+SybilAmplification::~SybilAmplification()
+{
+    cancelAndDelete(beaconTimer);
+    cancelAndDelete(burstTimer);
 }
 
-void SybilAmplification::initialize(int stage) {
+void SybilAmplification::initialize(int stage)
+{
     AttackBase::initialize(stage);
-
     if (stage == 0) {
-        // Parse attack parameters
-        numSybilIds = getParameterInt("numSybilIds", 10);
-        coordinatedRequests = getParameterBool("coordinatedRequests", true);
-        spoofLocation = getParameterBool("spoofLocation", false);
-        targetContent = getParameter("targetContent", "/traffic");
-
-        // Register signals
-        sybilRequestSignal = registerSignal("sybilRequest");
-        identitySwitchSignal = registerSignal("identitySwitch");
-
-        // Update identity distribution
-        identityDist = std::uniform_int_distribution<int>(0, numSybilIds - 1);
-
-        EV_INFO << "Sybil Amplification initialized: " << numSybilIds
-                << " identities, coordinated=" << coordinatedRequests << endl;
+        numSybilIds    = getParameterInt("numSybilIds", 12);
+        targetContent  = getParameter("targetContent", "/traffic");
+        targetItems    = getParameterInt("targetItems", 5);
+        beaconInterval = getParameterDouble("beaconInterval", 0.1);
+        burstMeanGap   = getParameterDouble("burstMeanGap", 0.5);
+        spoofRadius    = getParameterDouble("spoofRadius", 10.0);
     }
 }
 
-void SybilAmplification::handleMessage(cMessage *msg) {
-    if (msg == requestTimer) {
-        if (attackActive && shouldExecuteBasedOnIntensity()) {
-            if (coordinatedRequests) {
-                generateCoordinatedRequests();
-            } else {
-                SybilIdentity &identity = selectNextIdentity();
-                sendSybilInterest(identity);
+void SybilAmplification::startAttack()
+{
+    auto *ctl = dynamic_cast<VehicleController *>(getParentModule()->getSubmodule("controller"));
+    const std::string me = ctl ? ctl->nodeName() : getParentModule()->getFullName();
+    ids.clear();
+    for (int i = 0; i < numSybilIds; ++i) {
+        double r = uniform(0.0, spoofRadius), a = uniform(0.0, 2 * M_PI);
+        ids.push_back(Identity{"SYBIL_" + me + "_" + std::to_string(i),
+                               r * std::cos(a), r * std::sin(a), 0});
+    }
+    logAttackEvent("START", std::to_string(numSybilIds) + " forged identities");
+    if (!beaconTimer) { beaconTimer = new cMessage("sybilBeacon"); scheduleAt(simTime() + uniform(0, beaconInterval), beaconTimer); }
+    if (!burstTimer)  { burstTimer  = new cMessage("sybilBurst");  scheduleAt(simTime() + exponential(burstMeanGap), burstTimer); }
+    stats.attacksLaunched++;
+}
+
+void SybilAmplification::stopAttack()
+{
+    cancelAndDelete(beaconTimer); beaconTimer = nullptr;
+    cancelAndDelete(burstTimer);  burstTimer = nullptr;
+}
+
+void SybilAmplification::handleMessage(cMessage *msg)
+{
+    auto *ctl = dynamic_cast<VehicleController *>(getParentModule()->getSubmodule("controller"));
+    if (msg == beaconTimer) {
+        if (ctl && attackActive) {
+            const Coord &p = ctl->getCurrentPosition();
+            for (auto &id : ids) {
+                BeaconPacket *b = new BeaconPacket();
+                b->setVehicleId(id.id.c_str());
+                // Same content and GPS noise as a benign beacon: a forged
+                // identity moves with its owner, so it claims the owner's
+                // speed and heading, at a small fixed offset.
+                b->setLatitude(p.x + id.dx + normal(0.0, 0.5));
+                b->setLongitude(p.y + id.dy + normal(0.0, 0.5));
+                b->setSpeed(ctl->getCurrentSpeed());
+                b->setHeading(ctl->getCurrentHeading());
+                b->setSeq(id.seq++);
+                b->setTimestamp(simTime());
+                ctl->injectRaw(b, id.id);
+                ++beaconsSent;
             }
         }
-        scheduleAt(simTime() + exponential(0.5), requestTimer);
-    } else {
+        scheduleAt(simTime() + beaconInterval, beaconTimer);
+    }
+    else if (msg == burstTimer) {
+        if (ctl && attackActive && uniform(0.0, 1.0) < intensity) {
+            // Every identity requests the same attacker-chosen name.
+            // Catalog item k lives under prefix k mod 3, so /traffic holds the
+            // items 0, 3, 6, ...: promote the first targetItems of them.
+            std::string name = targetContent + "/item/" + std::to_string(3 * intuniform(0, targetItems - 1));
+            for (auto &id : ids) {
+                InterestPacket *it = new InterestPacket();
+                it->setName(name.c_str());
+                it->setNonce(intrand(INT_MAX));
+                it->setInterestLifetime(4.0);
+                it->setTimestamp(simTime());
+                it->setHopCount(1);
+                ctl->injectRaw(it, id.id);
+                ++requestsSent;
+            }
+            ++bursts;
+            stats.packetsGenerated += ids.size();
+        }
+        scheduleAt(simTime() + exponential(burstMeanGap), burstTimer);
+    }
+    else {
         AttackBase::handleMessage(msg);
     }
 }
 
-void SybilAmplification::finish() {
+void SybilAmplification::finish()
+{
     AttackBase::finish();
-    recordScalar("totalSybilRequests", requestsGenerated);
-    recordScalar("numSybilIdentities", numSybilIds);
-    recordScalar("coordinatedRequests", coordinatedRequests ? 1 : 0);
-}
-
-void SybilAmplification::startAttack() {
-    EV_WARN << "[ATTACK START] Sybil Amplification with " << numSybilIds
-            << " fake identities targeting " << targetContent << endl;
-
-    logAttackEvent("START", "Sybil Amplification attack initiated");
-
-    // Create fake identities
-    createSybilIdentities();
-
-    // Start request generation timer
-    requestTimer = new cMessage("sybilRequestTimer");
-    scheduleAt(simTime() + exponential(1.0), requestTimer);
-
-    stats.attacksLaunched++;
-}
-
-void SybilAmplification::stopAttack() {
-    EV_WARN << "[ATTACK STOP] Sybil Amplification stopped. Generated "
-            << requestsGenerated << " requests from " << sybilIdentities.size()
-            << " fake identities" << endl;
-
-    logAttackEvent("STOP", "Sybil Amplification attack terminated");
-
-    cancelAndDelete(requestTimer);
-    requestTimer = nullptr;
-
-    sybilIdentities.clear();
-}
-
-void SybilAmplification::executeAttack() {
-    // Main execution happens in handleMessage
-}
-
-void SybilAmplification::createSybilIdentities() {
-    sybilIdentities.clear();
-
-    for (int i = 0; i < numSybilIds; i++) {
-        SybilIdentity identity;
-        identity.id = "SYBIL_" + nodeIdentifier + "_" + std::to_string(i);
-        identity.nodeId = 10000 + nodeId * 100 + i;  // Fake node IDs
-
-        if (spoofLocation) {
-            identity.x = uniform(0, 15000);
-            identity.y = uniform(0, 16000);
-        } else {
-            identity.x = 0;
-            identity.y = 0;
-        }
-
-        identity.lastActive = simTime();
-        sybilIdentities.push_back(identity);
-
-        EV_INFO << "Created Sybil identity: " << identity.id
-                << " (nodeId=" << identity.nodeId << ")" << endl;
-    }
-}
-
-void SybilAmplification::generateCoordinatedRequests() {
-    // All Sybil identities request the same content simultaneously
-    std::string targetName = generateTargetName();
-
-    for (auto &identity : sybilIdentities) {
-        InterestPacket *interest = new InterestPacket();
-        interest->setName(targetName.c_str());
-        interest->setNonce(intrand(INT_MAX));
-        interest->setInterestLifetime(4.0);
-        interest->setTimestamp(simTime());
-        interest->setHopCount(0);
-        interest->setPriority(1);
-
-        // Set source as Sybil identity using forwardingHint field
-        interest->setForwardingHint(identity.id.c_str());
-
-        send(interest, "ndnOut");
-
-        identity.lastActive = simTime();
-        requestsGenerated++;
-        emit(sybilRequestSignal, 1L);
-    }
-
-    EV_WARN << "Coordinated Sybil attack: " << sybilIdentities.size()
-            << " requests for " << targetName << endl;
-}
-
-void SybilAmplification::sendSybilInterest(const SybilIdentity &identity) {
-    std::string targetName = generateTargetName();
-
-    InterestPacket *interest = new InterestPacket();
-    interest->setName(targetName.c_str());
-    interest->setNonce(intrand(INT_MAX));
-    interest->setInterestLifetime(4.0);
-    interest->setTimestamp(simTime());
-    interest->setHopCount(0);
-    interest->setPriority(1);
-
-    // Set source as Sybil identity using forwardingHint field
-    interest->setForwardingHint(identity.id.c_str());
-
-    send(interest, "ndnOut");
-
-    requestsGenerated++;
-    emit(sybilRequestSignal, 1L);
-
-    EV_INFO << "Sybil request from " << identity.id << ": " << targetName << endl;
-}
-
-SybilAmplification::SybilIdentity& SybilAmplification::selectNextIdentity() {
-    // Round-robin or random selection
-    if (coordinatedRequests) {
-        currentIdentityIndex = (currentIdentityIndex + 1) % sybilIdentities.size();
-    } else {
-        currentIdentityIndex = identityDist(rng);
-    }
-
-    emit(identitySwitchSignal, currentIdentityIndex);
-    return sybilIdentities[currentIdentityIndex];
-}
-
-std::string SybilAmplification::generateTargetName() {
-    std::stringstream ss;
-    ss << targetContent << "/data/" << intrand(1000);
-    return ss.str();
+    recordScalar("sybilIdentities", (double)ids.size());
+    recordScalar("sybilBeaconsSent", beaconsSent);
+    recordScalar("sybilRequestsSent", requestsSent);
+    recordScalar("sybilBursts", bursts);
 }
 
 } // namespace veremivndn

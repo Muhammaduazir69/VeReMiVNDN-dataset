@@ -1,320 +1,123 @@
 //
-// VeReMiVNDN - Cache Privacy Leakage Attack Implementation
+// VeReMiVNDN - Cache privacy leakage (timing side channel)
 //
 
 #include "CachePrivacyLeakage.h"
-#include <sstream>
+#include "../../vndn/node/VehicleController.h"
+#include <climits>
 
 namespace veremivndn {
 
 Define_Module(CachePrivacyLeakage);
 
-CachePrivacyLeakage::CachePrivacyLeakage()
-    : shareCache(true), leakRequests(true), collectHistory(true),
-      probeInterval(2.0), snapshotsCollected(0), requestsLeaked(0),
-      profilesBuilt(0), privacyViolations(0), probeTimer(nullptr) {
-}
-
-CachePrivacyLeakage::~CachePrivacyLeakage() {
+CachePrivacyLeakage::~CachePrivacyLeakage()
+{
     cancelAndDelete(probeTimer);
 }
 
-void CachePrivacyLeakage::initialize(int stage) {
+void CachePrivacyLeakage::initialize(int stage)
+{
     AttackBase::initialize(stage);
-
     if (stage == 0) {
-        // Parse attack-specific parameters
-        shareCache = getParameterBool("shareCache", true);
-        leakRequests = getParameterBool("leakRequests", true);
-        collectHistory = getParameterBool("collectHistory", true);
-        probeInterval = getParameterDouble("probeInterval", 2.0);
-        targetVehicles = getParameter("targetVehicles", "all");
-
-        // Register signals
-        snapshotsCollectedSignal = registerSignal("snapshotsCollected");
-        requestsLeakedSignal = registerSignal("requestsLeaked");
+        probeInterval = getParameterDouble("probeInterval", 0.25);
+        rttThreshold  = getParameterDouble("rttThreshold", 0.010);
+        targetPrefix  = getParameter("targetPrefix", "");
         privacyLeakageSignal = registerSignal("privacyLeakage");
-
-        snapshotsCollected = 0;
-        requestsLeaked = 0;
-        profilesBuilt = 0;
-        privacyViolations = 0;
-
-        EV_INFO << "CachePrivacyLeakage attack initialized at node " << nodeIdentifier << endl;
     }
 }
 
-void CachePrivacyLeakage::handleMessage(cMessage *msg) {
-    if (msg == probeTimer) {
-        probeCaches();
+void CachePrivacyLeakage::startAttack()
+{
+    logAttackEvent("START", "cache-timing probes on overheard names");
+    if (!probeTimer) {
+        probeTimer = new cMessage("probeTimer");
         scheduleAt(simTime() + probeInterval, probeTimer);
-    } else {
-        AttackBase::handleMessage(msg);
     }
+    stats.attacksLaunched++;
 }
 
-void CachePrivacyLeakage::finish() {
-    AttackBase::finish();
-    recordScalar("snapshotsCollected", snapshotsCollected);
-    recordScalar("requestsLeaked", requestsLeaked);
-    recordScalar("profilesBuilt", profilesBuilt);
-    recordScalar("privacyViolations", privacyViolations);
-}
-
-void CachePrivacyLeakage::startAttack() {
-    EV_INFO << "Starting Cache Privacy Leakage attack at node " << nodeIdentifier << endl;
-    logAttackEvent("START", "Cache privacy leakage attack initiated");
-
-    // Start periodic cache probing
-    probeTimer = new cMessage("probeTimer");
-    scheduleAt(simTime() + probeInterval, probeTimer);
-}
-
-void CachePrivacyLeakage::stopAttack() {
-    EV_INFO << "Stopping Cache Privacy Leakage attack at node " << nodeIdentifier << endl;
-    logAttackEvent("STOP", "Snapshots collected: " + std::to_string(snapshotsCollected) +
-                           ", Privacy violations: " + std::to_string(privacyViolations));
-
+void CachePrivacyLeakage::stopAttack()
+{
     cancelAndDelete(probeTimer);
     probeTimer = nullptr;
 }
 
-void CachePrivacyLeakage::executeAttack() {
-    if (!shouldExecuteBasedOnIntensity()) {
+void CachePrivacyLeakage::onOverheard(cPacket *pkt)
+{
+    Enter_Method_Silent();
+    if (!attackActive) return;
+    simtime_t now = simTime();
+
+    // Neighbors are learned from their beacons; nothing about what they
+    // requested is learned from the air.
+    if (auto *b = dynamic_cast<BeaconPacket *>(pkt)) {
+        std::string who = b->getSenderId();
+        if (who.rfind("vehicle[", 0) == 0) neighbors[who] = now;
         return;
     }
 
-    // Analyze collected cache information
-    if (snapshotsCollected > 0) {
-        analyzeCachePatterns();
-    }
-
-    // Correlate vehicle interests
-    if (snapshotsCollected > 5) {
-        correlateVehicleInterests();
-    }
+    // A reply to one of our probes: time it and infer hit or miss.
+    auto *d = dynamic_cast<DataPacket *>(pkt);
+    if (!d) return;
+    auto pr = pending.find(d->getName());
+    if (pr == pending.end()) return;
+    double rtt = (now - pr->second).dbl();
+    bool hit = rtt < rttThreshold;
+    bool truth = d->getServedFromCache();   // evaluation only
+    ++replies;
+    if (hit) ++inferredHit;
+    if (truth) ++truthHit;
+    if (hit == truth) ++correct;
+    pending.erase(pr);
+    emit(privacyLeakageSignal, 1L);
 }
 
-void CachePrivacyLeakage::probeCaches() {
-    EV_DEBUG << "Probing caches for privacy information" << endl;
+void CachePrivacyLeakage::handleMessage(cMessage *msg)
+{
+    if (msg != probeTimer) { AttackBase::handleMessage(msg); return; }
+    simtime_t now = simTime();
+    for (auto it = neighbors.begin(); it != neighbors.end(); )
+        if ((now - it->second).dbl() > learnWindow) it = neighbors.erase(it); else ++it;
+    for (auto it = pending.begin(); it != pending.end(); )
+        if ((now - it->second).dbl() > probeTimeout) it = pending.erase(it); else ++it;
 
-    // Simulate requesting cache snapshots from nearby vehicles
-    int numVehiclesToProbe = intuniform(3, 10);
-
-    for (int i = 0; i < numVehiclesToProbe; i++) {
-        std::string vehicleId = "vehicle[" + std::to_string(intuniform(0, 99)) + "]";
-
-        if (targetVehicles != "all" && vehicleId.find(targetVehicles) == std::string::npos) {
-            continue;  // Skip non-target vehicles
+    auto *ctl = dynamic_cast<VehicleController *>(getParentModule()->getSubmodule("controller"));
+    if (ctl && !neighbors.empty()) {
+        // Guess one of a neighbor's personal content names. The naming scheme
+        // (/safety/accident/<vehicle>/<n>) is public, the request counter n is
+        // not: at the benign rate of one request every 2 s it is at most t/2,
+        // and the attacker guesses it uniformly. A fast reply means a nearby
+        // cache holds the name, i.e. the neighbor asked for it recently.
+        auto it = neighbors.begin();
+        std::advance(it, intuniform(0, (int)neighbors.size() - 1));
+        int nmax = std::max(1, (int)(now.dbl() / 2.0));
+        std::string name = "/safety/accident/" + it->first + "/" +
+                           std::to_string(intuniform(0, nmax));
+        if (!pending.count(name)) {
+            InterestPacket *probe = new InterestPacket();
+            probe->setName(name.c_str());
+            probe->setNonce(intrand(INT_MAX));
+            probe->setInterestLifetime(probeTimeout);
+            probe->setTimestamp(now);
+            probe->setHopCount(1);            // looks like an originated Interest
+            pending[name] = now;
+            ctl->injectRaw(probe, "");
+            ++probes;
+            stats.packetsGenerated++;
         }
-
-        requestCacheSnapshot(vehicleId);
     }
+    scheduleAt(now + probeInterval, probeTimer);
 }
 
-void CachePrivacyLeakage::requestCacheSnapshot(const std::string &vehicleId) {
-    // Simulate requesting cache snapshot from a vehicle
-    EV_DEBUG << "Requesting cache snapshot from " << vehicleId << endl;
-
-    // Extract cache information (simulated)
-    CacheSnapshot snapshot = extractCacheInformation();
-    snapshot.vehicleId = vehicleId;
-    snapshot.timestamp = simTime();
-
-    // Store snapshot
-    collectedSnapshots[vehicleId] = snapshot;
-
-    snapshotsCollected++;
-    emit(snapshotsCollectedSignal, 1L);
-    stats.packetsModified++;
-
-    // Leak information if enabled
-    if (leakRequests) {
-        leakCacheInformation(snapshot);
-    }
-
-    // Extract privacy info
-    std::set<std::string> privacyInfo = extractPrivacyInfo(snapshot);
-    if (!privacyInfo.empty()) {
-        buildPrivacyProfile(vehicleId, privacyInfo);
-    }
-
-    EV_WARN << "PRIVACY VIOLATION: Collected cache snapshot from " << vehicleId
-            << " with " << snapshot.cachedContent.size() << " cached items" << endl;
-}
-
-CacheSnapshot CachePrivacyLeakage::extractCacheInformation() {
-    CacheSnapshot snapshot;
-
-    // Simulate extracting cache content (typical VNDN content names)
-    std::vector<std::string> sampleContent = {
-        "/safety/accident/lat/42.36/long/-71.09",
-        "/traffic/congestion/highway/I95",
-        "/location/update/vehicle/ABC123",
-        "/video/entertainment/movie1",
-        "/map/tiles/boston/downtown",
-        "/emergency/alert/fire/location",
-        "/weather/current/boston",
-        "/parking/availability/lot5"
-    };
-
-    // Randomly select cached content
-    int numCached = intuniform(3, 8);
-    for (int i = 0; i < numCached; i++) {
-        int idx = intuniform(0, sampleContent.size() - 1);
-        snapshot.cachedContent.push_back(sampleContent[idx]);
-        snapshot.requestCounts[sampleContent[idx]] = intuniform(1, 10);
-    }
-
-    return snapshot;
-}
-
-void CachePrivacyLeakage::leakCacheInformation(const CacheSnapshot &snapshot) {
-    // Leak cache information (e.g., broadcast or share with other malicious nodes)
-
-    for (const auto &content : snapshot.cachedContent) {
-        std::string leakInfo = "LEAK: " + snapshot.vehicleId + " requested " + content;
-        leakedInformation.push_back(leakInfo);
-
-        requestsLeaked++;
-        emit(requestsLeakedSignal, 1L);
-        emit(privacyLeakageSignal, 1L);
-        privacyViolations++;
-
-        EV_WARN << "PRIVACY LEAK: " << leakInfo << endl;
-    }
-
-    stats.packetsGenerated++;
-}
-
-void CachePrivacyLeakage::analyzeCachePatterns() {
-    // Analyze patterns across collected cache snapshots
-
-    std::map<std::string, int> contentPopularity;
-
-    for (const auto &entry : collectedSnapshots) {
-        const CacheSnapshot &snapshot = entry.second;
-
-        for (const auto &content : snapshot.cachedContent) {
-            contentPopularity[content]++;
-        }
-    }
-
-    EV_DEBUG << "Cache pattern analysis: " << contentPopularity.size()
-             << " unique content items across " << collectedSnapshots.size()
-             << " vehicles" << endl;
-
-    // Identify privacy-sensitive patterns
-    for (const auto &entry : contentPopularity) {
-        if (entry.first.find("location") != std::string::npos ||
-            entry.first.find("vehicle") != std::string::npos) {
-            privacyViolations++;
-            emit(privacyLeakageSignal, 1L);
-        }
-    }
-}
-
-void CachePrivacyLeakage::correlateVehicleInterests() {
-    // Correlate interests across multiple vehicles to build profiles
-
-    for (const auto &entry : collectedSnapshots) {
-        const std::string &vehicleId = entry.first;
-        const CacheSnapshot &snapshot = entry.second;
-
-        for (const auto &content : snapshot.cachedContent) {
-            vehicleProfiles[vehicleId].insert(content);
-        }
-    }
-
-    EV_WARN << "Correlated interests for " << vehicleProfiles.size()
-            << " vehicles - PRIVACY VIOLATION" << endl;
-}
-
-std::set<std::string> CachePrivacyLeakage::extractPrivacyInfo(const CacheSnapshot &snapshot) {
-    std::set<std::string> privacyInfo;
-
-    for (const auto &content : snapshot.cachedContent) {
-        // Extract privacy-sensitive information from content names
-        if (content.find("location") != std::string::npos) {
-            privacyInfo.insert("LOCATION_INFO: " + content);
-        }
-        if (content.find("vehicle") != std::string::npos) {
-            privacyInfo.insert("VEHICLE_ID: " + content);
-        }
-        if (content.find("lat") != std::string::npos ||
-            content.find("long") != std::string::npos) {
-            privacyInfo.insert("GPS_COORDINATES: " + content);
-        }
-        if (content.find("emergency") != std::string::npos ||
-            content.find("accident") != std::string::npos) {
-            privacyInfo.insert("EMERGENCY_INFO: " + content);
-        }
-    }
-
-    return privacyInfo;
-}
-
-void CachePrivacyLeakage::buildPrivacyProfile(const std::string &vehicleId,
-                                                const std::set<std::string> &interests) {
-    if (interests.empty()) return;
-
-    profilesBuilt++;
-    privacyViolations += interests.size();
-
-    EV_WARN << "PRIVACY VIOLATION: Built profile for " << vehicleId
-            << " with " << interests.size() << " privacy-sensitive items:" << endl;
-
-    for (const auto &interest : interests) {
-        EV_WARN << "  - " << interest << endl;
-        emit(privacyLeakageSignal, 1L);
-    }
-}
-
-cMessage* CachePrivacyLeakage::manipulatePacket(cMessage *msg) {
-    // CRITICAL: Intercept packets to extract cache privacy information
-    // This is a passive attack that monitors cache access patterns
-
-    InterestPacket *interest = dynamic_cast<InterestPacket*>(msg);
-    DataPacket *data = dynamic_cast<DataPacket*>(msg);
-
-    if (!interest && !data) {
-        return msg;  // Unknown packet type
-    }
-
-    // Attack based on probability (intensity)
-    if (!shouldExecuteBasedOnIntensity()) {
-        return msg;
-    }
-
-    std::string name;
-    if (interest) {
-        name = interest->getName();
-
-        // Collect Interest names to infer cache access patterns
-        privacyViolations++;
-        emit(privacyLeakageSignal, 1L);
-        snapshotsCollected++;
-
-        requestsLeaked++;
-        emit(requestsLeakedSignal, 1L);
-
-        EV_WARN << "CACHE_PRIVACY: Captured Interest '" << name << "' for analysis" << endl;
-    }
-    else if (data) {
-        name = data->getName();
-
-        // Data packets reveal what's cached
-        if (data->isCacheable()) {
-            privacyViolations++;
-            emit(privacyLeakageSignal, 1L);
-
-            EV_WARN << "CACHE_PRIVACY: Leaked cached content '" << name << "'" << endl;
-        }
-    }
-
-    // Passive attack - don't modify packets
-    stats.packetsModified++;  // "Modified" means "analyzed"
-    return msg;
+void CachePrivacyLeakage::finish()
+{
+    AttackBase::finish();
+    recordScalar("privacyProbes", probes);
+    recordScalar("privacyReplies", replies);
+    recordScalar("privacyInferredHits", inferredHit);
+    recordScalar("privacyTrueHits", truthHit);
+    recordScalar("privacyCorrectInferences", correct);
+    recordScalar("privacyInferenceAccuracy", replies ? (double)correct / replies : 0.0);
 }
 
 } // namespace veremivndn

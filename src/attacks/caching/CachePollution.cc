@@ -20,8 +20,14 @@ void CachePollution::initialize(int stage) {
     if (stage == 0) {
         unpopularContent = getParameterBool("unpopularContent", true);
         requestRate = getParameterInt("requestRate", 50);
-        contentPoolSize = getParameterInt("contentPoolSize", 1000);
+        // Both spellings are accepted; the configuration used "unpopularPoolSize",
+        // which this class previously ignored, silently falling back to 1000.
+        contentPoolSize = getParameterInt("unpopularPoolSize",
+                                          getParameterInt("contentPoolSize", 1000));
         targetPrefix = getParameter("targetPrefix", "/unpopular");
+        // v1.1: the pool can be the unpopular tail of the real catalogue, so
+        // that producers answer and the polluting Data enters the caches.
+        poolOffset = getParameterInt("poolOffset", 10000);
 
         pollutionRequestSignal = registerSignal("pollutionRequest");
         cacheFilledSignal = registerSignal("cacheFilled");
@@ -51,7 +57,7 @@ void CachePollution::finish() {
     AttackBase::finish();
     recordScalar("totalPollutionRequests", pollutionCount);
     recordScalar("uniqueContentRequested", uniqueContentRequested);
-    recordScalar("cacheUtilization", (double)uniqueContentRequested / contentPoolSize);
+    recordScalar("pollutionPoolCoverage", (double)uniqueContentRequested / contentPoolSize);   // share of the unpopular pool requested
 }
 
 void CachePollution::startAttack() {
@@ -85,7 +91,7 @@ void CachePollution::executeAttack() {
 void CachePollution::generateUnpopularNames() {
     unpopularNames.clear();
     for (int i = 0; i < contentPoolSize; i++) {
-        std::string name = targetPrefix + "/item/" + std::to_string(i + 10000);
+        std::string name = targetPrefix + "/item/" + std::to_string(i + poolOffset);
         unpopularNames.push_back(name);
     }
     EV_INFO << "Generated " << unpopularNames.size() << " unpopular content names" << endl;

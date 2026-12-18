@@ -175,8 +175,7 @@ void PIT::handleSatisfyRequest(PITSatisfyRequest *request) {
         EV_INFO << "Satisfied PIT entry for " << name << ", forwarding to "
                 << inFaces.size() << " faces" << endl;
 
-        removeEntry(name);
-        currentSize--;
+        removeEntry(name);   // removeEntry() already decrements currentSize
         emit(pitSizeSignal, (long)currentSize);
         emit(pitOccupancySignal, getOccupancy());
     } else {
@@ -186,6 +185,18 @@ void PIT::handleSatisfyRequest(PITSatisfyRequest *request) {
 
     send(response, "processorOut");
     delete request;
+}
+
+void PIT::rejectPending(const std::string &name, int inFace) {
+    Enter_Method_Silent();
+    PITEntry *entry = findEntry(name);
+    if (!entry) return;
+    entry->incomingFaces.erase(inFace);
+    if (entry->incomingFaces.empty()) {
+        removeEntry(name);
+        ++totalRejected;
+        emit(pitSizeSignal, (long)currentSize);
+    }
 }
 
 void PIT::finish() {
@@ -199,6 +210,8 @@ void PIT::finish() {
     recordScalar("totalExpirations", totalExpirations);
     recordScalar("totalSatisfied", totalSatisfied);
     recordScalar("totalAggregated", totalAggregated);
+    recordScalar("totalRejected", totalRejected);
+    recordScalar("invariantViolations", invariantViolations);
     recordScalar("satisfactionRatio", totalInsertions > 0 ? (double)totalSatisfied / totalInsertions : 0);
 
     EV_INFO << "PIT statistics: "
@@ -362,10 +375,22 @@ PITEntry* PIT::createEntry(const std::string &name, simtime_t lifetime) {
 void PIT::removeEntry(const std::string &name) {
     auto it = entries.find(name);
     if (it != entries.end()) {
+        sojournSum += (simTime() - it->second->arrivalTime).dbl();
+        ++sojournCount;
         delete it->second;
         entries.erase(it);
         currentSize--;
         totalRemovals++;
+        // Invariant (v1.1): the size counter is the table size and is never
+        // negative. v1.0.0 decremented twice on a satisfied Interest, and the
+        // negative value wrapped to about 4.29e9 in the exported pitSize.
+        if (currentSize < 0 || currentSize != (int)entries.size()) {
+            ++invariantViolations;
+            if (hasPar("strictInvariants") && par("strictInvariants").boolValue())
+                throw cRuntimeError("PIT invariant violated: currentSize=%d entries=%zu",
+                                    currentSize, entries.size());
+            currentSize = (int)entries.size();
+        }
 
         emit(pitSizeSignal, currentSize);
         emit(pitOccupancySignal, getOccupancy());

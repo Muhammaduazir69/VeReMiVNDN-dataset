@@ -80,13 +80,13 @@ void InterestAggregation::stopAttack() {
 }
 
 void InterestAggregation::executeAttack() {
-    if (!shouldExecuteBasedOnIntensity()) {
-        return;
-    }
 
-    // Generate crafted Interests at specified rate
-    double intervalSeconds = 1.0 / aggregationRate;
-    if (uniform(0, 1) < intervalSeconds * 10) {  // Approximate rate control
+    // v1.1: aggregationRate is honoured. The tick is 100 ms, so a Poisson
+    // number with mean aggregationRate/10 is sent per tick. Before v1.1 the
+    // test "uniform < 10/rate" sent at most one Interest per tick, so the
+    // configured 50/s produced about 0.8/s after the intensity draw.
+    int burst = poisson(intensity * aggregationRate / 10.0);
+    for (int b = 0; b < burst; ++b) {
 
         InterestPacket *interest = nullptr;
 
@@ -129,7 +129,6 @@ void InterestAggregation::executeAttack() {
         }
     }
 
-    // Periodically monitor PIT aggregation
     if ((int)simTime().dbl() % 5 == 0) {
         monitorPitAggregation();
     }
@@ -247,38 +246,9 @@ double InterestAggregation::calculateAggregationRatio() {
 }
 
 cMessage* InterestAggregation::manipulatePacket(cMessage *msg) {
-    // CRITICAL: Intercept Interest packets and manipulate aggregation behavior
-
-    InterestPacket *interest = dynamic_cast<InterestPacket*>(msg);
-    if (!interest) {
-        // Not an Interest packet, forward unchanged
-        return msg;
-    }
-
-    // Attack based on probability (intensity)
-    if (!shouldExecuteBasedOnIntensity()) {
-        return msg;
-    }
-
-    // Manipulate Interest to prevent PIT aggregation
-    // Change nonce to make it unique (prevents aggregation)
-    int newNonce = generateUniqueNonce();
-    interest->setNonce(newNonce);
-
-    // Also append unique suffix to name
-    std::string originalName = interest->getName();
-    std::stringstream ss;
-    ss << originalName << "/noagg/" << interestsCrafted;
-    interest->setName(ss.str().c_str());
-
-    aggregationsPrevented++;
-    emit(aggregationPreventedSignal, 1L);
-    stats.packetsModified++;
-
-    EV_WARN << "PREVENT_AGG: Interest '" << originalName
-            << "' modified with unique nonce " << newNonce << endl;
-
-    return interest;
+    // v1.1: the attacker's own Interests pass unchanged. Renaming them (as
+    // before v1.1) only sabotaged the attacker's own requests.
+    return msg;
 }
 
 } // namespace veremivndn

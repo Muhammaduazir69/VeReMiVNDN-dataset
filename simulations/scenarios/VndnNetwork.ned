@@ -52,7 +52,7 @@ import inet.visualizer.contract.IIntegratedVisualizer;
 network VndnNetwork
 {
     parameters:
-        @display("bgb=17500,18000;bgg=500,2,grey95;bgs=100,m");
+        @display("bgb=20000,18000;bgg=500,2,grey95;bgs=100,m");
 
         // =====================================================================
         // PLAYGROUND DIMENSIONS
@@ -68,6 +68,16 @@ network VndnNetwork
         // Grid shape used to place the RSUs; numRSU should equal
         // rsuGridCols * rsuGridRows for a fully populated grid.
         int rsuGridCols = default(1);
+        // Which residue class of vehicle indices is adversarial (index % 5 ==
+        // attackerOffset). The campaign sets it from the seed, so a given
+        // vehicle is an attacker in some runs and benign in others and a
+        // detector cannot succeed by recognizing identities across seeds.
+        int attackerOffset = default(0);
+        // VeReMiVNDN v1.1: the trace seed and attacker ratio. Roles and the
+        // attacker set are drawn with vndnHash(index, v11Seed, salt), so they
+        // do not depend on the order in which vehicles enter.
+        int v11Seed = default(0);
+        double v11AttackerRatio = default(0);
         int rsuGridRows = default(numRSU);
         int numMaliciousVehicles = default(5);
         double maliciousVehicleRatio = default(0.1);
@@ -127,7 +137,7 @@ network VndnNetwork
         // =================================================================
         visualizer: <default(firstAvailableOrEmpty("IntegratedCanvasVisualizer"))> like IIntegratedVisualizer if typename != "" {
             parameters:
-                @display("p=800,1000;i=block/eye,#33AAFF;is=s");
+                @display("p=18800,1000;i=block/cogwheel");
         }
 
         connectionManager: ConnectionManager {
@@ -135,7 +145,7 @@ network VndnNetwork
                 sendDirect = true;
                 maxInterfDist = parent.interferenceRange;
                 drawMaxIntfDist = false;
-                @display("p=800,2000;i=abstract/multicast,#4488FF;is=s");
+                @display("p=18800,2500;i=abstract/multicast");
         }
 
         world: BaseWorldUtility {
@@ -143,7 +153,7 @@ network VndnNetwork
                 playgroundSizeX = parent.playgroundSizeX;
                 playgroundSizeY = parent.playgroundSizeY;
                 playgroundSizeZ = parent.playgroundSizeZ;
-                @display("p=800,3500;i=misc/globe,#44AAFF;is=s");
+                @display("p=18800,4000;i=misc/globe");
         }
 
         manager: TraCIScenarioManagerLaunchd {
@@ -151,17 +161,17 @@ network VndnNetwork
                 updateInterval = 0.1s;
                 moduleType = "veremivndn.vndn.node.VndnVehicle";
                 moduleName = "vehicle";
-                @display("p=800,5000;i=block/network2,#44AAFF;is=s");
+                @display("p=18800,5500;i=block/network2");
         }
 
         obstacles: ObstacleControl {
             parameters:
-                @display("p=800,6500;i=block/building,#888888;is=s");
+                @display("p=18800,7000;i=misc/building");
         }
 
         annotations: AnnotationManager {
             parameters:
-                @display("p=800,8000;i=block/app,#888888;is=s");
+                @display("p=18800,8500;i=block/app");
         }
 
         // =================================================================
@@ -179,11 +189,14 @@ network VndnNetwork
                 // exchange the caching, data and forwarding planes depend on
                 // never took place. A grid of rsuGridCols x rsuGridRows spaces
                 // the infrastructure at realistic corridor intervals.
-                mobility.x = parent.playgroundSizeX / (parent.rsuGridCols + 1)
-                             * ((index % parent.rsuGridCols) + 1);
-                mobility.y = parent.playgroundSizeY / (parent.rsuGridRows + 1)
-                             * ((index / parent.rsuGridCols) + 1);
-                mobility.z = 10;
+                // VndnRSU has no mobility submodule, so a "mobility.x" assignment
+                // matches nothing and is silently ignored: every RSU then sat at
+                // (0,0), outside the map, and never heard an Interest. The grid
+                // position is carried by the RSU's own rsuPosX/rsuPosY instead.
+                rsuPosX = parent.playgroundSizeX / (parent.rsuGridCols + 1)
+                          * ((index % parent.rsuGridCols) + 1);
+                rsuPosY = parent.playgroundSizeY / (parent.rsuGridRows + 1)
+                          * ((index / parent.rsuGridCols) + 1);
 
                 nic.phy80211p.transmitPower = 40mW;
                 nic.phy80211p.sensitivity = -95dBm;
@@ -196,7 +209,7 @@ network VndnNetwork
                 idsDetectionThreshold = parent.idsThreshold;
                 idsLogging = parent.idsLogging;
 
-                @display("i=device/antennatower,#FFB800;is=vl;r=500,#FFD70066,2");
+                @display("i=device/antennatower;r=800,#FFD70033,1");
         }
 
         // Vehicle nodes - dynamically created by TraCI/SUMO
@@ -353,8 +366,8 @@ network UrbanVndnNetwork
         rsu[numRSU]: VndnRSU {
             parameters:
                 nodeId = index + 1000;
-                dispX = (index == 0 ? 285 : index == 1 ? 805 : index == 2 ? 545 : index == 3 ? 295 : index == 4 ? 805 : index == 5 ? 165 : index == 6 ? 935 : index == 7 ? 545 : index == 8 ? 545 : 935);
-                dispY = (index == 0 ? 795 : index == 1 ? 795 : index == 2 ? 545 : index == 3 ? 285 : index == 4 ? 285 : index == 5 ? 545 : index == 6 ? 545 : index == 7 ? 925 : index == 8 ? 155 : 155);
+                dispX = default((index == 0 ? 285 : index == 1 ? 805 : index == 2 ? 545 : index == 3 ? 295 : index == 4 ? 805 : index == 5 ? 165 : index == 6 ? 935 : index == 7 ? 545 : index == 8 ? 545 : 935));
+                dispY = default((index == 0 ? 795 : index == 1 ? 795 : index == 2 ? 545 : index == 3 ? 285 : index == 4 ? 285 : index == 5 ? 545 : index == 6 ? 545 : index == 7 ? 925 : index == 8 ? 155 : 155));
                 rsuPosX = dispX * 1m;
                 rsuPosY = dispY * 1m;
 
@@ -523,8 +536,8 @@ network HighwayVndnNetwork
         rsu[numRSU]: VndnRSU {
             parameters:
                 nodeId = index + 1000;
-                dispX = (index == 0 ? 325 : index == 1 ? 885 : index == 2 ? 1425 : index == 3 ? 1975 : index == 4 ? 2575 : index == 5 ? 3125 : index == 6 ? 3725 : 4275);
-                dispY = 345;
+                dispX = default((index == 0 ? 325 : index == 1 ? 885 : index == 2 ? 1425 : index == 3 ? 1975 : index == 4 ? 2575 : index == 5 ? 3125 : index == 6 ? 3725 : 4275));
+                dispY = default(345);
                 rsuPosX = dispX * 1m;
                 rsuPosY = dispY * 1m;
 

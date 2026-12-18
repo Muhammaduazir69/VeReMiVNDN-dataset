@@ -3,6 +3,7 @@
 //
 
 #include "AttackBase.h"
+#include "../vndn/v11/V11Common.h"
 #include <sstream>
 #include <cstdlib>
 
@@ -18,6 +19,8 @@ AttackBase::~AttackBase() {
     cancelAndDelete(startAttackMsg);
     cancelAndDelete(stopAttackMsg);
     cancelAndDelete(attackTickMsg);
+    if (getParentModule())
+        AttackRegistry::instance().clear(getParentModule()->getId());
 }
 
 void AttackBase::initialize(int stage) {
@@ -66,7 +69,11 @@ void AttackBase::initialize(int stage) {
         // Vehicles are created by TraCI throughout the run, so a node that
         // enters the scenario after its configured start time must begin
         // attacking immediately rather than trying to schedule into the past.
-        if (startTime > 0) {
+        // A vehicle that enters after the window has closed never attacks.
+        // Before v1.1 such a vehicle started at entry and, with its stop time
+        // already in the past, attacked until the end of the run.
+        bool windowOver = duration > 0 && startTime + duration <= simTime();
+        if (startTime > 0 && !windowOver) {
             simtime_t begin = std::max(startTime, simTime());
             startAttackMsg = new cMessage("startAttack");
             scheduleAt(begin, startAttackMsg);
@@ -91,6 +98,8 @@ void AttackBase::handleMessage(cMessage *msg) {
         attackActive = true;
         attackStarted = simTime();
         startAttack();  // Call derived class implementation
+        // Ground truth for row labels (v1.1): this host is attacking now.
+        AttackRegistry::instance().setActive(getParentModule()->getId(), attackType);
         emit(attackActiveSignal, 1L);
 
         // Schedule periodic attack execution (every 100ms)
@@ -109,6 +118,7 @@ void AttackBase::handleMessage(cMessage *msg) {
         attackActive = false;
         attackEnded = simTime();
         stopAttack();  // Call derived class implementation
+        AttackRegistry::instance().clear(getParentModule()->getId());
         emit(attackActiveSignal, 0L);
 
         cancelAndDelete(attackTickMsg);
@@ -207,6 +217,9 @@ void AttackBase::refreshDisplay() const {
 }
 
 void AttackBase::finish() {
+    // The duration was only updated by a stop that never comes for attacks
+    // running to the end of the scenario, so it read zero.
+    if (attackActive) updateStatistics();
     recordScalar("attackPacketsGenerated", stats.packetsGenerated);
     recordScalar("attackPacketsModified", stats.packetsModified);
     recordScalar("attackPacketsDropped", stats.packetsDropped);
@@ -304,8 +317,7 @@ cMessage* AttackBase::manipulatePacket(cMessage *msg) {
     //   - Return modified/original packet to forward it
     //   - Return nullptr to DROP the packet (stops propagation)
 
-    stats.packetsModified++;
-    emit(packetsModifiedSignal, 1L);
+    // A pass-through is not a modification and is not counted as one.
     return msg;  // Default: forward unchanged
 }
 
@@ -321,9 +333,7 @@ cMessage* AttackBase::generateMaliciousPacket() {
     //
     // This is typically called by executeAttack() in a loop to generate bursts
 
-    stats.packetsGenerated++;
-    emit(packetsGeneratedSignal, 1L);
-    return nullptr;  // Default: no packet
+    return nullptr;  // Default: no packet, so nothing is counted
 }
 
 void AttackBase::startAttack() {

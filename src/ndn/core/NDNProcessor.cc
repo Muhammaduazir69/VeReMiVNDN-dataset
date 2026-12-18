@@ -4,8 +4,11 @@
 //
 
 #include "NDNProcessor.h"
+#include "../../trident/TrustRegistry.h"
 #include "../../ids/features/FeatureExtractor.h"
 #include "NdnControlMessages_m.h"
+#include "../tables/PIT.h"
+#include "../tables/FIB.h"
 
 namespace veremivndn {
 
@@ -28,6 +31,7 @@ void NDNProcessor::initialize() {
     nodeIdentifier = par("nodeType").stdstringValue() + std::to_string(nodeId);
     enableCaching = par("enableCaching");
     enableSignatureVerification = par("enableSignatureVerification");
+    rejectUnroutedInterests = par("rejectUnroutedInterests");
     signatureVerificationDelay = par("signatureVerificationDelay");
     forwardingStrategy = par("forwardingStrategy").stdstringValue();
     if (hasPar("enableTridentAdmission"))
@@ -116,14 +120,16 @@ void NDNProcessor::handleNetworkPacket(cMessage *msg) {
         inFace = registerFace(gateIndex);
     }
 
-    if (InterestPacket *interest = dynamic_cast<InterestPacket*>(msg)) {
+    // NackPacket derives from InterestPacket, so it must be tested first or
+    // every NACK would be processed as a new Interest.
+    if (NackPacket *nack = dynamic_cast<NackPacket*>(msg)) {
+        processNack(nack, inFace);
+    }
+    else if (InterestPacket *interest = dynamic_cast<InterestPacket*>(msg)) {
         processInterest(interest, inFace);
     }
     else if (DataPacket *data = dynamic_cast<DataPacket*>(msg)) {
         processData(data, inFace);
-    }
-    else if (NackPacket *nack = dynamic_cast<NackPacket*>(msg)) {
-        processNack(nack, inFace);
     }
     else {
         EV_WARN << "Unknown packet type" << endl;
@@ -173,6 +179,9 @@ void NDNProcessor::refreshDisplay() const {
 void NDNProcessor::finish() {
     EV_INFO << "NDNProcessor " << nodeIdentifier << " finishing" << endl;
     recordScalar("pendingTransactions", (long)pendingTransactions.size());
+    recordScalar("deadNonceDrops", deadNonceDrops);
+    recordScalar("unsolicitedData", unsolicitedData);
+    recordScalar("tridentCacheRejects", tridentCacheRejects);
 }
 
 FeatureExtractor *NDNProcessor::getExeObserver() {
@@ -192,8 +201,31 @@ void NDNProcessor::processInterest(InterestPacket *interest, int inFace) {
     emit(interestReceivedSignal, 1L);
     interestsReceived++;
 
+    // Dead Nonce List: drop a wire copy of an Interest this node has already
+    // handled within one lifetime (a relay echo, or a copy that arrives after
+    // the PIT entry was satisfied).
+    {
+        const simtime_t now = simTime();
+        while (!deadNonceQueue.empty() && deadNonceQueue.front().first <= now) {
+            deadNonces.erase(deadNonceQueue.front().second);
+            deadNonceQueue.pop_front();
+        }
+        std::string key = std::string(interest->getName()) + "#" + std::to_string(interest->getNonce());
+        if (inFace != 0 && deadNonces.count(key)) {
+            ++deadNonceDrops;
+            emit(packetDroppedSignal, 1L);
+            delete interest;
+            return;
+        }
+        if (deadNonces.insert(key).second) {
+            simtime_t life = interest->getInterestLifetime() > 0 ? interest->getInterestLifetime() : 4.0;
+            deadNonceQueue.emplace_back(now + life, key);
+        }
+    }
+
     if (FeatureExtractor *obs = getExeObserver()) {
-        obs->observeInterest(interest);
+        // Per-neighbor observation now happens at reception in the node
+        // controller, for every frame the node hears (see processWirelessPacket).
         // The per-neighbor observation above feeds the plane features only, and
         // is gated behind exePlaneFeaturesEnabled. The 69-feature sliding
         // window that the exported dataset is built from is filled by
@@ -261,8 +293,12 @@ void NDNProcessor::handleCSResponse(cMessage *msg) {
 
         DataPacket *cachedData = const_cast<DataPacket*>(dynamic_cast<const DataPacket*>(response->getData()));
         if (cachedData) {
-            // Send cached data back to requesting face
-            forwardData(cachedData->dup(), trans.inFace);
+            // Send cached data back to requesting face. The served-from-cache
+            // flag is simulation-only ground truth for scoring the cache-timing
+            // prober; no detector reads it.
+            DataPacket *reply = cachedData->dup();
+            reply->setServedFromCache(true);
+            forwardData(reply, trans.inFace);
         }
 
         // Clean up
@@ -377,7 +413,17 @@ void NDNProcessor::handleFIBResponse(cMessage *msg) {
     if (!response->getFound() || response->getNextHopsArraySize() == 0) {
         // No route - send NACK back
         EV_WARN << "No route for " << response->getName() << endl;
-        sendNack(interest->dup(), trans.inFace, NACK_NO_ROUTE);
+        if (rejectUnroutedInterests) {
+            // NFD: the strategy rejects the pending Interest, so no Data is
+            // later forwarded on its behalf, and only a local application is
+            // told. A node that merely overheard the Interest stays silent.
+            if (PIT *pit = dynamic_cast<PIT*>(getParentModule()->getSubmodule("pit")))
+                pit->rejectPending(interest->getName(), trans.inFace);
+            if (trans.inFace == 0)
+                sendNack(interest->dup(), trans.inFace, NACK_NO_ROUTE);
+        } else {
+            sendNack(interest->dup(), trans.inFace, NACK_NO_ROUTE);
+        }
         delete interest;
         delete response;
         pendingTransactions.erase(it);
@@ -397,11 +443,10 @@ void NDNProcessor::handleFIBResponse(cMessage *msg) {
         if (!requester.empty()) obs->observeForwardDelay(requester, forwardDelay.dbl());
     }
 
+    // The FIB has already excluded the incoming face, except where a relay may
+    // forward back out of the broadcast wireless face (ad hoc face semantics).
     for (unsigned int i = 0; i < response->getNextHopsArraySize(); i++) {
-        int nextHop = response->getNextHops(i);
-        if (nextHop != trans.inFace) {  // Don't send back to incoming face
-            forwardInterest(interest->dup(), nextHop);
-        }
+        forwardInterest(interest->dup(), response->getNextHops(i));
     }
 
     delete interest;
@@ -419,7 +464,8 @@ void NDNProcessor::processData(DataPacket *data, int inFace) {
     // Observe before any admission check, so that Data which fails
     // verification still contributes signature evidence to the data plane.
     if (FeatureExtractor *obs = getExeObserver()) {
-        obs->observeData(data);
+        // Per-neighbor observation now happens at reception in the node
+        // controller, for every frame the node hears (see processWirelessPacket).
         obs->notifyPacket(data);
     }
 
@@ -481,9 +527,11 @@ void NDNProcessor::handlePITSatisfyResponse(PITSatisfyResponse *response) {
     DataPacket *data = dynamic_cast<DataPacket*>(trans.packet);
 
     if (!response->getFound()) {
-        // No matching PIT entry - unsolicited data
-        EV_WARN << "Unsolicited data: " << response->getName() << endl;
-        emit(packetDroppedSignal, 1L);
+        // No matching PIT entry: unsolicited Data, typically overheard on the
+        // broadcast medium. It has already been cached (opportunistic VNDN
+        // caching) and is counted separately, not as a dropped packet.
+        EV_DETAIL << "Unsolicited data: " << response->getName() << endl;
+        ++unsolicitedData;
         if (FeatureExtractor *obs = getExeObserver())
             if (data) obs->observeDrop(data->getSenderId());
         delete data;
@@ -492,9 +540,17 @@ void NDNProcessor::handlePITSatisfyResponse(PITSatisfyResponse *response) {
         return;
     }
 
-    // Forward data to all requesting faces
+    // Forward data to all requesting faces. As in NFD, Data never goes back
+    // out of the face it arrived on, except at an ad hoc relay, whose single
+    // broadcast face is both. Without this, any node holding a PIT entry for
+    // an overheard Interest re-broadcast the returning Data, so non-relay
+    // producers acted as unplanned Data relays.
+    bool adHocRelay = false;
+    if (FIB *fib = dynamic_cast<FIB*>(getParentModule()->getSubmodule("fib")))
+        adHocRelay = fib->isAdHocRelay();
     for (unsigned int i = 0; i < response->getOutFacesArraySize(); i++) {
         int outFace = response->getOutFaces(i);
+        if (outFace == trans.inFace && !adHocRelay) continue;
         forwardData(data->dup(), outFace);
     }
 
@@ -507,7 +563,8 @@ void NDNProcessor::processNack(NackPacket *nack, int inFace) {
     emit(nackReceivedSignal, 1L);
 
     if (FeatureExtractor *obs = getExeObserver()) {
-        obs->observeNack(nack);
+        // Per-neighbor observation now happens at reception in the node
+        // controller, for every frame the node hears (see processWirelessPacket).
         obs->notifyPacket(nack);
     }
 
@@ -572,6 +629,7 @@ void NDNProcessor::sendNack(InterestPacket *interest, int outFace, NackReason re
     } else {
         delete nack;
     }
+    delete interest;   // callers pass a copy (interest->dup()); it was leaked
 }
 
 int NDNProcessor::registerFace(int gateIndex) {
@@ -606,14 +664,16 @@ int NDNProcessor::getGateForFace(int faceId) {
 bool NDNProcessor::shouldCacheData(DataPacket *data) {
     if (!enableCaching || !data->isCacheable())
         return false;
-    // TRIDENT prong 2: poisoning-resilient cache admission. Reject Data that is
-    // unsigned, has a blanked signature (the signature of poisoned/forged
-    // content), or carries a sub-threshold trust score, so it can never be
-    // served from the Content Store on a later cache hit.
+    // TRIDENT prong 2: trust-gated cache admission (see below).
+    // Trust-gated: Data received from a sender whose current trust is below
+    // tau_cache, or who is quarantined, is not admitted. No signature is
+    // verified here; admission relies only on the shared trust table.
     if (enableTridentAdmission) {
-        if (!data->isSigned()) return false;
-        if (std::string(data->getSignature()).empty()) return false;
-        if (data->getTrustScore() < 0.5) return false;
+        TrustRegistry *reg = TrustRegistry::get(this);
+        if (reg && !reg->admitToCache(data->getSenderId())) {
+            ++tridentCacheRejects;
+            return false;
+        }
     }
     return true;
 }

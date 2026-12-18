@@ -6,8 +6,11 @@
 #include "RSUController.h"
 #include "../../attacks/crosslayer/JammingMedium.h"
 #include "NeighborIndex.h"
+#include "../../ndn/tables/CS.h"
+#include "../../ndn/packets/Payload.h"
 #include "../../ids/features/FeatureExtractor.h"
 #include "VehicleController.h"
+#include "../../trident/TrustRegistry.h"
 
 namespace veremivndn {
 
@@ -17,7 +20,15 @@ namespace veremivndn {
 static bool nodePositionOf(cModule *host, double &x, double &y) {
     if (!host) return false;
     cModule *mob = host->getSubmodule("mobility");
-    if (!mob) return false;
+    if (!mob) {
+        // Static RSU without a mobility submodule: position is a parameter.
+        if (host->hasPar("rsuPosX") && host->hasPar("rsuPosY")) {
+            x = host->par("rsuPosX").doubleValue();
+            y = host->par("rsuPosY").doubleValue();
+            return true;
+        }
+        return false;
+    }
     if (auto *bm = dynamic_cast<veins::BaseMobility *>(mob)) {
         veins::Coord c = bm->getPositionAt(simTime());
         x = c.x; y = c.y;
@@ -39,11 +50,16 @@ RSUController::RSUController()
       contentCounter(0), packetsSent(0), packetsReceived(0), rsuIndex(0) {}
 
 RSUController::~RSUController() {
+    NeighborIndex::instance().remove(getParentModule());
     cancelAndDelete(contentTimer);
     cancelAndDelete(announceTimer);
+    cancelAndDelete(advTimer);
 }
 
 void RSUController::initialize() {
+    producerDelay = par("producerDelay").doubleValue();
+    if (cModule *nn = getParentModule()->getSubmodule("ndnNode"))
+        localCs = nn->getSubmodule("cs");
     // Get gate IDs
     ndnInGate = findGate("ndnIn");
     ndnOutGate = findGate("ndnOut");
@@ -82,11 +98,25 @@ void RSUController::initialize() {
     }
 
     // Schedule timers
+    // No periodic push of content: an RSU produces Data only in answer to an
+    // Interest. The former timer injected unsolicited Data with freshness 0
+    // (never expiring) into every cache in range several times per second.
     contentTimer = new cMessage("rsuContentTimer");
-    scheduleAt(simTime() + contentInterval, contentTimer);
 
     announceTimer = new cMessage("rsuAnnounceTimer");
     scheduleAt(simTime() + announceInterval, announceTimer);
+    // ---- VeReMiVNDN v1.1 ----
+    v11ControlPlane = par("v11ControlPlane").boolValue();
+    v11Channel = (std::string(par("channelModel").stringValue()) == "loadaware");
+    answerUnknownNames = par("answerUnknownNames").boolValue();
+    v11CatalogSize = par("catalogSize");
+    advInterval = par("advInterval").doubleValue();
+    advLifetime = par("advLifetime").doubleValue();
+    advTtl = par("advTtl");
+    if (v11ControlPlane) {
+        advTimer = new cMessage("rsuAdvTimer");
+        scheduleAt(simTime() + uniform(0.05, advInterval), advTimer);
+    }
 
     WATCH(packetsSent);
     WATCH(packetsReceived);
@@ -145,6 +175,28 @@ void RSUController::handleSelfMessage(cMessage *msg) {
         generateContent();
         scheduleAt(simTime() + contentInterval, contentTimer);
     }
+    else if (msg == advTimer) {
+        // The roadside unit announces every prefix it serves, cost 0.
+        std::string list;
+        for (const std::string &pfx : producedPrefixes) { if (!list.empty()) list += ","; list += pfx; }
+        if (!list.empty()) {
+            std::string me = getParentModule()->getFullName();
+            PrefixAnnouncement *a = new PrefixAnnouncement("PrefixAnnouncement");
+            a->setName(list.c_str());
+            a->setPrefixList(list.c_str());
+            a->setOriginId(me.c_str());
+            a->setSeq(advSeq++);
+            a->setCost(0);
+            a->setTtl(advTtl);
+            a->setRouteLifetime(advLifetime);
+            a->setIsSigned(true);
+            a->setSignature(("SIG_" + rsuId).c_str());
+            a->setTimestamp(simTime());
+            ++annOriginated;
+            deliverToNeighbors(a, 0.001);
+        }
+        scheduleAt(simTime() + advInterval * uniform(0.9, 1.1), advTimer);
+    }
     else if (msg == announceTimer) {
         announcePrefix();
         scheduleAt(simTime() + announceInterval, announceTimer);
@@ -188,12 +240,20 @@ void RSUController::processNDNPacket(cPacket *pkt) {
     // the pending (wire-face) PIT entry and dispatches the Data toward the wire
     // face, where handleMessage() broadcasts it. CS is populated en route, so
     // repeat requests are served from cache. Everything stays at packet level.
+    if (dynamic_cast<NackPacket*>(pkt)) {
+        delete pkt;                 // a NACK is not a request to answer
+        return;
+    }
     if (InterestPacket *interest = dynamic_cast<InterestPacket*>(pkt)) {
+        if (!answerUnknownNames && !v11ContentExists(interest->getName(), v11CatalogSize)) {
+            delete interest;      // no such content: stay silent
+            return;
+        }
         EV_INFO << "RSU producer app answering Interest: " << interest->getName() << endl;
 
         DataPacket *data = new DataPacket();
         data->setName(interest->getName());
-        data->setContent(("RSU_Content_" + rsuId).c_str());
+        data->setContent(randomPayload(this).c_str());
         data->setContentLength(256);
         data->setTimestamp(simTime());
         data->setFreshnessPeriod(10.0);
@@ -203,7 +263,13 @@ void RSUController::processNDNPacket(cPacket *pkt) {
         data->setTrustScore(1.0);
         data->setIsCacheable(true);
 
-        sendToNDN(data);          // app face -> forwarder -> satisfies PIT -> wire
+        // Producing fresh content costs time (assembly and signing), which is
+        // what separates a cache hit from a producer answer in the timing side
+        // channel. The delay is jittered by +/- one third.
+        if (producerDelay > 0.0)
+            sendDelayed(data, producerDelay * uniform(0.67, 1.33), ndnOutGate);
+        else
+            sendToNDN(data);
         delete interest;
     }
     else {
@@ -214,6 +280,7 @@ void RSUController::processNDNPacket(cPacket *pkt) {
 }
 
 void RSUController::deliverToNeighbors(cPacket *pkt, double delaySec) {
+    if (DataPacket *dp = dynamic_cast<DataPacket*>(pkt)) dataOnAir.mark(dp->getName(), simTime());
     // The RSU is backhaul-connected infrastructure: its answer is delivered to
     // every vehicle (coordinate-free infra plane) on the dedicated directIn gate.
     // A small delaySec models the producer/backhaul latency, so that a co-located
@@ -227,8 +294,14 @@ void RSUController::deliverToNeighbors(cPacket *pkt, double delaySec) {
 
     double rx = 0.0, ry = 0.0;
     nodePositionOf(getParentModule(), rx, ry);
-    const double R = 800.0;   // RSU coverage radius (m)
+    const double R = networkCommRange();   // same range as vehicles: symmetric links
 
+    double v11Air = 0.0;
+    if (v11Channel) {
+        int fb = v11FrameBytes(pkt);
+        pkt->setByteLength(fb);
+        v11Air = v11Airtime(fb);
+    }
     std::vector<const NeighborIndex::Entry *> near;
     near.reserve(64);
     NeighborIndex::instance().query(rx, ry, R, getParentModule(), near);
@@ -240,19 +313,30 @@ void RSUController::deliverToNeighbors(cPacket *pkt, double delaySec) {
         if (JammingMedium::instance().anyActive()) {
             if (uniform(0.0, 1.0) <
                 JammingMedium::instance().lossProbabilityAt(e->x, e->y)) {
-                if (cModule *fe = peer->getSubmodule("featureExtractor"))
-                    if (auto *obs = dynamic_cast<FeatureExtractor *>(fe))
-                        obs->observePhyLoss();
+                // The receiver is not told about the loss: it can only infer it
+                // from gaps in the beacon sequence (FeatureExtractor::observeBeacon).
+                ++framesLostToJamming;
                 continue;
             }
         }
 
+        if (v11Channel) {
+            const int pid = peer->getId();
+            ChannelState &ch = ChannelState::instance();
+            double load = ch.cbr(pid, simTime());
+            ch.note(pid, simTime(), v11Air);
+            double ddx = e->x - rx, ddy = e->y - ry;
+            double pOk = ChannelState::pDist(std::sqrt(ddx * ddx + ddy * ddy), R)
+                         * (1.0 - ChannelState::pColl(load));
+            if (uniform(0.0, 1.0) >= pOk) { ++framesLostChannel; continue; }
+        }
         cModule *peerCtrl = peer->getSubmodule("controller");
         if (!peerCtrl) continue;
         cGate *inGate = peerCtrl->gate("directIn");
         if (!inGate) continue;
 
-        sendDirect(pkt->dup(), delaySec, 0, peerCtrl, inGate->getId());
+        // Per-receiver processing and access jitter of up to 3 ms.
+        sendDirect(pkt->dup(), delaySec + uniform(0.0, 0.003), 0, peerCtrl, inGate->getId());
         ++delivered;
     }
     packetsSent += delivered;
@@ -267,6 +351,19 @@ void RSUController::processWirelessPacket(cPacket *pkt) {
     // app. Data heard off the air is of no use to a producer, so it is dropped.
     EV_INFO << "RSU heard wireless packet: " << pkt->getName() << endl;
 
+    // The monitor observes every NDN frame the RSU receives, once, here.
+    if (cModule *fe = getParentModule()->getSubmodule("featureExtractor")) {
+        if (auto *obs = dynamic_cast<FeatureExtractor *>(fe)) {
+            if (auto *i = dynamic_cast<InterestPacket *>(pkt)) obs->observeInterest(i);
+            else if (auto *d = dynamic_cast<DataPacket *>(pkt)) obs->observeData(d);
+            else if (auto *n = dynamic_cast<NackPacket *>(pkt)) obs->observeNack(n);
+        }
+    }
+
+    if (dynamic_cast<PrefixAnnouncement*>(pkt)) {
+        delete pkt;                 // a roadside unit is an origin, not a learner
+        return;
+    }
     if (BeaconPacket *bp = dynamic_cast<BeaconPacket*>(pkt)) {
         if (cModule *fe = getParentModule()->getSubmodule("featureExtractor"))
             if (auto *obs = dynamic_cast<FeatureExtractor *>(fe))
@@ -274,11 +371,35 @@ void RSUController::processWirelessPacket(cPacket *pkt) {
         delete pkt;                 // presence beacon; static FIB needs no learning
         return;
     }
-    if (dynamic_cast<InterestPacket*>(pkt)) {
+    if (dynamic_cast<NackPacket*>(pkt)) {
+        delete pkt;                 // a NACK is never lifted as an Interest
+        return;
+    }
+    if (InterestPacket *oi = dynamic_cast<InterestPacket*>(pkt)) {
+        // Quarantine is enforced at the RSU as well: an isolated sender's
+        // Interests are not served (this is where a wrongly quarantined benign
+        // consumer loses service, i.e. where collateral damage shows up).
+        if (TrustRegistry *reg = TrustRegistry::get(this)) {
+            if (reg->gate(getParentModule()->getFullName(), oi->getSenderId(), nullptr, true,
+                          [](DataPacket *) { return true; }) != GateVerdict::ACCEPT) {
+                delete pkt;
+                return;
+            }
+        }
+        // A cached copy whose Data was on the air within 10 ms is not sent
+        // again: that transmission already reaches this requester (DataOnAir.h).
+        CS *cs = dynamic_cast<CS *>(localCs);
+        if (cs && cs->contains(oi->getName()) &&
+            dataOnAir.recent(oi->getName(), simTime(), 0.010)) {
+            ++dataOnAir.suppressed;
+            delete pkt;
+            return;
+        }
         send(pkt, wireOutGate);     // lift into forwarder on the wire face
         return;
     }
-    // DataPacket / other: a producer does not consume Data.
+    // Data: a producer does not consume it, but notes that it was on the air.
+    if (DataPacket *dp = dynamic_cast<DataPacket*>(pkt)) dataOnAir.mark(dp->getName(), simTime());
     delete pkt;
 }
 
@@ -293,8 +414,12 @@ void RSUController::refreshDisplay() const {
 
 void RSUController::finish() {
     recordScalar("totalContentGenerated", contentCounter);
+    recordScalar("annOriginated", annOriginated);
+    recordScalar("framesLostChannel", framesLostChannel);
     recordScalar("packetsSent", packetsSent);
+    recordScalar("framesLostToJamming", framesLostToJamming);
     recordScalar("packetsReceived", packetsReceived);
+    recordScalar("dataOnAirSuppressed", dataOnAir.suppressed);
     EV_INFO << "RSU Controller finishing. Generated " << contentCounter << " content items" << endl;
 }
 
@@ -306,7 +431,7 @@ void RSUController::generateContent() {
         
         DataPacket *data = new DataPacket();
         data->setName(name.c_str());
-        data->setContent(("Content_" + rsuId).c_str());
+        data->setContent(randomPayload(this).c_str());
         data->setContentLength(256);
         data->setTimestamp(simTime());
         data->setIsSigned(true);
@@ -329,8 +454,16 @@ void RSUController::announcePrefix() {
         beacon->setProducedPrefixes(i, producedPrefixes[i].c_str());
     }
 
-    // Send prefix announcement to NDN layer
-    sendToNDN(beacon);
+    // Broadcast the announcement directly on the medium. Handing it to the
+    // local forwarder, as before, dropped it as an unknown packet type, so no
+    // vehicle ever learned an RSU's position or identity from a beacon.
+    double rx = 0.0, ry = 0.0;
+    nodePositionOf(getParentModule(), rx, ry);
+    beacon->setLatitude(rx);
+    beacon->setLongitude(ry);
+    beacon->setSeq(beaconSeq++);
+    beacon->setTimestamp(simTime());
+    deliverToNeighbors(beacon, 0.0);
 
     EV_INFO << "RSU announced prefixes: " << rsuId << endl;
 }

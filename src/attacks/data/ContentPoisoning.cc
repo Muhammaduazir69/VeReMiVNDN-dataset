@@ -3,6 +3,7 @@
 //
 
 #include "ContentPoisoning.h"
+#include "../../ndn/packets/Payload.h"
 
 namespace veremivndn {
 
@@ -81,7 +82,9 @@ DataPacket* ContentPoisoning::poisonData(DataPacket *original) {
 }
 
 std::string ContentPoisoning::generateFakeContent() {
-    return "FAKE_DATA_FROM_ATTACKER_" + std::to_string(simTime().dbl());
+    // Forged content is drawn from the same distribution as honest content,
+    // so it can only be told apart by its (missing) signature.
+    return randomPayload(this);
 }
 
 } // namespace veremivndn

@@ -19,6 +19,7 @@ protected:
     bool unpopularContent;
     int requestRate;
     int contentPoolSize;
+    int poolOffset = 10000;   // v1.1: first catalogue index of the pool
     std::string targetPrefix;
 
     // Tracking

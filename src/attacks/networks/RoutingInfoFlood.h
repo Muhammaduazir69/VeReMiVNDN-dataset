@@ -1,109 +1,55 @@
 //
-// VeReMiVNDN - Routing Information Flood (FIB/PIT Spoof) Attack
+// VeReMiVNDN v1.1 - Routing Information Flood
 //
-// Attack #18: Routing Information Flood (FIB/PIT Spoof)
-// Layer: Control / Forwarding
-// Description: Malicious advertisements cause excessive FIB updates or spoof PIT entries,
-//              leading to router instability and resource exhaustion
-// Impact: Router instability, resource exhaustion, routing table pollution, control plane overload
+// The attacker broadcasts forged prefix announcements at a high rate, each
+// carrying several fabricated prefixes with a long route lifetime. Every
+// neighbour that hears them installs the routes; once its bounded route
+// table is full, it evicts the entries closest to expiry, which are the
+// short-lived, frequently refreshed honest routes. The neighbour then has no
+// next hop to designate and falls back to broadcast, and the flood also
+// consumes channel airtime.
 //
-
+// In v1.0.0 the flooding functions only incremented counters, and the only
+// visible effect came from renaming the attacker's own Interests (independent
+// evaluation, Reddy and Karri, Nov 2026). Here the forged traffic is on the
+// air and acts on the neighbours' tables.
+//
 #ifndef __VEREMIVNDN_ROUTINGINFOFLOOD_H
 #define __VEREMIVNDN_ROUTINGINFOFLOOD_H
 
 #include "../AttackBase.h"
-#include "../../ndn/packets/NdnPackets_m.h"
-#include <map>
-#include <set>
-#include <vector>
+#include <string>
 
 namespace veremivndn {
 
-/**
- * Routing Attack Types
- */
-enum class RoutingAttackType {
-    FIB_FLOOD,              // Flood FIB with fake route advertisements
-    PIT_SPOOF,              // Spoof PIT entries
-    ROUTE_POISON,           // Poison routing information
-    CONTROL_OVERLOAD        // Overload control plane
-};
+class VehicleController;
 
-/**
- * RoutingInfoFlood
- *
- * Implements Routing Information Flood attack that overwhelms
- * routers with excessive FIB updates or spoofed PIT entries,
- * causing instability and resource exhaustion.
- *
- * Attack Parameters (JSON):
- * - fibUpdateRate: int - FIB updates per second (default: 100)
- * - spoofEntries: bool - Spoof PIT/FIB entries (default: true)
- * - fakeRoutes: bool - Advertise fake routes (default: true)
- * - targetRouter: string - Specific router to target (default: "all")
- * - floodIntensity: double - Flooding intensity 0.0-1.0 (default: 0.9)
- */
 class RoutingInfoFlood : public AttackBase
 {
-private:
-    // Attack parameters
-    int fibUpdateRate;
-    bool spoofEntries;
-    bool fakeRoutes;
-    std::string targetRouter;
-    double floodIntensity;
-    RoutingAttackType attackType;
+  private:
+    double announceRate = 60.0;        // forged announcements per second
+    int prefixesPerAnnouncement = 6;
+    double routeLifetime = 30.0;
+    int ttl = 1;
+    int namespaceSize = 5000;          // pool the fabricated prefixes are drawn from
+    cMessage *floodTimer = nullptr;
+    int seq = 0;
+    long announcements = 0, fabricatedRoutes = 0;
+    VehicleController *ctl();
 
-    // Attack state
-    uint64_t fibUpdatesFlooded;
-    uint64_t pitEntriesSpoofed;
-    uint64_t fakeRoutesAdvertised;
-    uint64_t controlMessagesFlooded;
-    std::set<std::string> poisonedPrefixes;
-    std::map<std::string, int> routeAdvertisementCount;
-
-    // Statistics
-    simsignal_t fibUpdatesFloodedSignal;
-    simsignal_t pitEntriesSpoofedSignal;
-    simsignal_t fakeRoutesSignal;
-    simsignal_t controlOverloadSignal;
-
-protected:
+  protected:
     virtual void initialize(int stage) override;
     virtual void handleMessage(cMessage *msg) override;
     virtual void finish() override;
-
-    // Attack lifecycle
     virtual void startAttack() override;
     virtual void stopAttack() override;
-    virtual void executeAttack() override;
-    virtual cMessage* manipulatePacket(cMessage *msg) override;
+    virtual void executeAttack() override {}
+    virtual cMessage *manipulatePacket(cMessage *msg) override { return msg; }
 
-    // FIB flooding
-    void floodFibUpdates();
-    void advertiseFakeRoute(const std::string &prefix);
-    void poisonRouteInformation(const std::string &prefix);
-
-    // PIT spoofing
-    void spoofPitEntry(const std::string &contentName);
-    void createFakePitEntry();
-
-    // Control plane overload
-    void overloadControlPlane();
-    void generateControlTraffic();
-
-public:
-    RoutingInfoFlood();
+  public:
     virtual ~RoutingInfoFlood();
-
-    // Attack-specific getters
-    uint64_t getFibUpdatesFlooded() const { return fibUpdatesFlooded; }
-    uint64_t getPitEntriesSpoofed() const { return pitEntriesSpoofed; }
-    uint64_t getFakeRoutesAdvertised() const { return fakeRoutesAdvertised; }
 };
-
-Define_Module(RoutingInfoFlood);
 
 } // namespace veremivndn
 
-#endif // __VEREMIVNDN_ROUTINGINFOFLOOD_H
+#endif

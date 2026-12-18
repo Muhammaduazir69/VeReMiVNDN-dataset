@@ -121,12 +121,14 @@ packet CSLookupRequest extends NDNControlMessage {
 packet CSLookupResponse extends NDNControlMessage {
     messageType = CS_LOOKUP_RESPONSE;
     bool found;
-    cMessage *data = nullptr;  // The cached data packet (if found) - cast to DataPacket* in C++
+    // Owned: the response carries its own copy, freed with the response.
+    cMessage *data @owned = nullptr;  // The cached data packet (if found) - cast to DataPacket* in C++
 }
 
 packet CSInsertRequest extends NDNControlMessage {
     messageType = CS_INSERT_REQUEST;
-    cMessage *data = nullptr;  // Data to cache - cast to DataPacket* in C++
+    // Owned: the request carries its own copy, freed with the request.
+    cMessage *data @owned = nullptr;  // Data to cache - cast to DataPacket* in C++
 }
 
 packet CSInsertResponse extends NDNControlMessage {

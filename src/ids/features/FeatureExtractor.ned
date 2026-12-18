@@ -45,6 +45,8 @@ simple FeatureExtractor
         // observer; the label column is post-hoc ground truth and is never an
         // input to the detectors. Empty string disables the export.
         string planeFeatureCsv             = default("");
+        // No labelled row is exported before this time (end of warm-up).
+        double exportStartTime @unit(s)    = default(0s);
 
         // Forwarding-behavior plane (Selective Forwarding)
         bool   enableForwardingBehaviorFeatures = default(true);

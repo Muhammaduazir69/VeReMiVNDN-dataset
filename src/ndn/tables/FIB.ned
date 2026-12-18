@@ -12,6 +12,11 @@ simple FIB
         bool enableDynamicRouting = default(true);       // Enable dynamic routing
         double entryLifetime @unit(s) = default(0s);     // Entry lifetime (0 = infinite)
         double cleanupInterval @unit(s) = default(5s);   // Cleanup interval
+        // Comma-separated prefixes that only RSUs produce; a producing vehicle
+        // does not route them to its application face.
+        string rsuOnlyPrefixes = default("");
+        // VeReMiVNDN v1.1: capacity of the announcement-learned route table.
+        int maxLearnedRoutes = default(200);
 
         // Statistics
         @signal[fibSize](type=long);

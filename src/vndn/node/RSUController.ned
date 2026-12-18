@@ -9,6 +9,16 @@ simple RSUController
 {
     parameters:
         @class(veremivndn::RSUController);
+        // Content production latency (assembly and signing) of the producer app.
+        double producerDelay @unit(s) = default(0s);
+        // ---- VeReMiVNDN v1.1 (defaults keep the earlier behaviour) ----
+        bool   v11ControlPlane = default(false);
+        string channelModel = default("unitdisk");
+        bool   answerUnknownNames = default(true);
+        int    catalogSize = default(200);
+        double advInterval @unit(s) = default(1s);
+        double advLifetime @unit(s) = default(3.5s);
+        int    advTtl = default(3);
 
         string producedPrefixes;
         double contentUpdateInterval @unit(s);

@@ -77,6 +77,11 @@ private:
     int totalExpirations;
     int totalSatisfied;
     int totalAggregated;
+    long totalRejected = 0;
+    // v1.1: time each removed entry spent in the table, and a size invariant.
+    double sojournSum = 0.0;
+    long sojournCount = 0;
+    long invariantViolations = 0;
 
     // Cleanup timer
     cMessage *cleanupTimer;
@@ -123,6 +128,9 @@ public:
     PITEntry* lookup(const std::string &name);
     bool satisfy(DataPacket *data, std::vector<int> &outFaces);
     bool aggregate(InterestPacket *interest, int inFace);
+    // Remove inFace from a pending entry that could not be forwarded; drop the
+    // entry when no requesting face remains (NFD reject).
+    void rejectPending(const std::string &name, int inFace);
 
     // Query operations
     bool hasEntry(const std::string &name) const;
@@ -131,6 +139,11 @@ public:
 
     // Statistics
     int getTotalInsertions() const { return totalInsertions; }
+    int getTotalExpirations() const { return totalExpirations; }
+    int getTotalRemovals() const { return totalRemovals; }
+    double getSojournSum() const { return sojournSum; }
+    long getSojournCount() const { return sojournCount; }
+    long getInvariantViolations() const { return invariantViolations; }
     int getTotalSatisfied() const { return totalSatisfied; }
     int getTotalAggregated() const { return totalAggregated; }
     int getMaxSize() const { return maxSize; }

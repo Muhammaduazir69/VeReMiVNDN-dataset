@@ -11,6 +11,7 @@
 #include "../core/NdnControlMessages_m.h"
 #include <map>
 #include <list>
+#include <unordered_map>
 #include <string>
 
 using namespace omnetpp;
@@ -32,15 +33,18 @@ public:
     int accessCount;
     simtime_t lastAccess;
     int size;  // bytes
+    bool hasExpiry = false;
 
     CSEntry(const std::string &n, DataPacket *d) :
         name(n), data(d), insertionTime(simTime()),
         expiryTime(0), accessCount(0), lastAccess(simTime()), size(0) {
         if (d) {
             size = d->getContentLength();
-            if (d->getFreshnessPeriod() > 0) {
-                expiryTime = simTime() + d->getFreshnessPeriod();
-            }
+            // NFD: a freshness period of zero (or none) makes the copy stale
+            // at once. It was treated as "never expires", so such Data stayed
+            // fresh in every cache for the whole run.
+            expiryTime = simTime() + (d->getFreshnessPeriod() > 0 ? d->getFreshnessPeriod() : SIMTIME_ZERO);
+            hasExpiry = true;
         }
     }
 
@@ -49,7 +53,7 @@ public:
     }
 
     bool isExpired() const {
-        return (expiryTime > 0 && simTime() >= expiryTime);
+        return hasExpiry && simTime() >= expiryTime;
     }
 
     bool isFresh() const {
@@ -61,11 +65,14 @@ class CS : public cSimpleModule {
 private:
     // Cache storage
     std::map<std::string, CSEntry*> entries;
-    std::list<std::string> lruList;  // For LRU policy
+    std::list<std::string> lruList;  // For LRU policy, most recent first
+    std::unordered_map<std::string, std::list<std::string>::iterator> lruPos;  // O(1) LRU updates
 
     // Configuration
     int maxSize;  // MB
     int maxSizeBytes;
+    int maxEntries = 0;  // packet-count capacity, 0 = unlimited
+    long popularHits = 0, popularMisses = 0;
     ReplacementPolicy policy;
     bool enabled;
 
@@ -141,6 +148,7 @@ public:
     // DP-IDS Penalisation API (Section 4.5)
     void reduceFreshness(const std::string &name, double factor);
     void bypassVehicleEntries(const std::string &vehicleId);
+    long purgeFromSender(const std::string &senderId);   // TRIDENT prong 2
 
     // Access to entries for divergence analysis
     const std::map<std::string, CSEntry*>& getEntries() const { return entries; }

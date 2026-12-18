@@ -8,6 +8,7 @@ simple PIT
 {
     parameters:
         @class(veremivndn::PIT);
+        bool strictInvariants = default(false);   // v1.1: abort on a size-counter violation
         int maxSize = default(1000);                    // Maximum PIT entries
         double defaultLifetime @unit(s) = default(4s);  // Default interest lifetime
         bool enableAggregation = default(true);         // Enable interest aggregation

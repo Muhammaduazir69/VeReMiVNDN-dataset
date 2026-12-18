@@ -9,6 +9,12 @@ simple CS
     parameters:
         @class(veremivndn::CS);
         int maxSize = default(100);  // MB
+        // Packet-count capacity, as NFD sizes its Content Store (cs_max_packets).
+        // 0 disables the count limit and leaves only the byte limit. A byte limit
+        // alone is meaningless at this content size: 100 MB of 256-byte objects
+        // is ~400k entries, which no 300 s run can fill, so nothing is ever
+        // evicted and cache pollution cannot take effect.
+        int maxEntries = default(0);
         bool enabled = default(true);
         string replacementPolicy = default("LRU");  // LRU, LFU, FIFO
         double cleanupInterval @unit(s) = default(5s);

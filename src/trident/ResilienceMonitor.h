@@ -6,6 +6,7 @@
 
 #include <omnetpp.h>
 #include <vector>
+#include <map>
 #include <string>
 #include <cstdio>
 
@@ -56,7 +57,9 @@ class ResilienceMonitor : public cSimpleModule
     FILE *csv = nullptr;
 
     // Helper: sum consumer (issued, satisfied) across all live vehicles.
-    void pollConsumers(long &issued, long &satisfied);
+    void pollConsumers(long &dIssued, long &dSatisfied, long &dIssuedAll, long &dSatisfiedAll);
+    std::map<std::string, std::pair<long, long>> prevCounts;
+    double lastISRAll = 0.0;
 };
 
 } // namespace veremivndn

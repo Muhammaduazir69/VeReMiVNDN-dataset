@@ -3,6 +3,7 @@
 //
 
 #include "CS.h"
+#include <cstdlib>
 #include "../core/NdnControlMessages_m.h"
 
 namespace veremivndn {
@@ -21,9 +22,25 @@ CS::~CS() {
     entries.clear();
 }
 
+// Popular-catalog accounting. Benign consumers draw /traffic, /info and
+// /content names "/item/<k>" with k below the catalog size; pollution and
+// evasion attackers use "/item/<10000+i>". Tracking hits on the popular names
+// separately measures what cache pollution is meant to degrade (the cache's
+// usefulness to legitimate demand), which the aggregate hit ratio hides
+// because it also counts the attacker's own always-missing requests.
+static bool isPopularCatalogName(const std::string &name) {
+    size_t p = name.rfind("/item/");
+    if (p == std::string::npos) return false;
+    const char *d = name.c_str() + p + 6;
+    if (!*d) return false;
+    for (const char *c = d; *c; ++c) if (*c < '0' || *c > '9') return false;
+    return std::atol(d) < 10000;
+}
+
 void CS::initialize() {
     maxSize = par("maxSize");
     maxSizeBytes = maxSize * 1024 * 1024;  // Convert MB to bytes
+    maxEntries = par("maxEntries");
     enabled = par("enabled");
 
     std::string policyStr = par("replacementPolicy").stdstringValue();
@@ -71,7 +88,12 @@ void CS::finish() {
     recordScalar("totalHits", totalHits);
     recordScalar("totalMisses", totalMisses);
     recordScalar("totalEvictions", totalEvictions);
+    recordScalar("totalExpired", totalExpired);
     recordScalar("hitRatio", getHitRatio());
+    recordScalar("popularHits", popularHits);
+    recordScalar("popularMisses", popularMisses);
+    recordScalar("popularHitRatio", (popularHits + popularMisses) > 0
+                 ? (double)popularHits / (popularHits + popularMisses) : 0.0);
 
     EV_INFO << "CS statistics: hits=" << totalHits
             << ", misses=" << totalMisses
@@ -86,13 +108,15 @@ bool CS::insert(DataPacket *data) {
     std::string name = data->getName();
     int dataSize = data->getContentLength();
 
-    // Check if already cached
-    if (contains(name)) {
-        CSEntry *existing = findEntry(name);
-        if (existing && existing->isFresh()) {
+    // Check if already cached. findEntry, not contains(): contains() is false
+    // for an expired entry, and skipping its removal would orphan the old
+    // entry (a leak) and drift currentSize.
+    if (CSEntry *existing = findEntry(name)) {
+        if (existing->isFresh()) {
             return false;  // Already cached and fresh
         }
         removeEntry(name);  // Remove stale entry
+        totalExpired++;
     }
 
     // Check space
@@ -126,6 +150,7 @@ DataPacket* CS::lookup(const std::string &name) {
 
     if (entry == nullptr || entry->isExpired()) {
         totalMisses++;
+        if (isPopularCatalogName(name)) popularMisses++;
         emit(csMissSignal, 1L);
         emit(csHitRatioSignal, getHitRatio());
 
@@ -143,6 +168,7 @@ DataPacket* CS::lookup(const std::string &name) {
     updateLRU(name);
 
     totalHits++;
+    if (isPopularCatalogName(name)) popularHits++;
     emit(csHitSignal, 1L);
     emit(csHitRatioSignal, getHitRatio());
 
@@ -161,6 +187,7 @@ void CS::clear() {
     }
     entries.clear();
     lruList.clear();
+    lruPos.clear();
     currentSize = 0;
     currentSizeBytes = 0;
 }
@@ -174,6 +201,7 @@ void CS::insertEntry(const std::string &name, DataPacket *data) {
     CSEntry *entry = new CSEntry(name, data);
     entries[name] = entry;
     lruList.push_front(name);
+    lruPos[name] = lruList.begin();
 
     currentSize++;
     currentSizeBytes += entry->size;
@@ -185,7 +213,8 @@ void CS::removeEntry(const std::string &name) {
         currentSizeBytes -= it->second->size;
         delete it->second;
         entries.erase(it);
-        lruList.remove(name);
+        auto p = lruPos.find(name);
+        if (p != lruPos.end()) { lruList.erase(p->second); lruPos.erase(p); }
         currentSize--;
     }
 }
@@ -253,8 +282,9 @@ void CS::evictFIFO() {
 }
 
 void CS::updateLRU(const std::string &name) {
-    lruList.remove(name);
-    lruList.push_front(name);
+    auto p = lruPos.find(name);
+    if (p == lruPos.end()) return;
+    lruList.splice(lruList.begin(), lruList, p->second);   // iterator stays valid
 }
 
 void CS::cleanupExpiredEntries() {
@@ -277,10 +307,11 @@ void CS::cleanupExpiredEntries() {
 }
 
 bool CS::isFull(int dataSize) const {
-    return currentSizeBytes + dataSize > maxSizeBytes;
+    return !hasSpace(dataSize);
 }
 
 bool CS::hasSpace(int dataSize) const {
+    if (maxEntries > 0 && (int)entries.size() >= maxEntries) return false;
     return currentSizeBytes + dataSize <= maxSizeBytes;
 }
 
@@ -305,6 +336,7 @@ void CS::handleLookupRequest(CSLookupRequest *request) {
     if (entry == nullptr || entry->isExpired()) {
         // Cache miss
         totalMisses++;
+        if (isPopularCatalogName(name)) popularMisses++;
         emit(csMissSignal, 1L);
         emit(csHitRatioSignal, getHitRatio());
 
@@ -323,6 +355,7 @@ void CS::handleLookupRequest(CSLookupRequest *request) {
         updateLRU(name);
 
         totalHits++;
+        if (isPopularCatalogName(name)) popularHits++;
         emit(csHitSignal, 1L);
         emit(csHitRatioSignal, getHitRatio());
 
@@ -362,10 +395,9 @@ void CS::handleInsertRequest(CSInsertRequest *request) {
 
     int dataSize = data->getContentLength();
 
-    // Check if already cached
-    if (contains(name)) {
-        CSEntry *existing = findEntry(name);
-        if (existing && existing->isFresh()) {
+    // Check if already cached (see CS::insert: an expired entry must be removed)
+    if (CSEntry *existing = findEntry(name)) {
+        if (existing->isFresh()) {
             // Already cached and fresh, no need to insert
             response->setSuccess(false);
             EV_INFO << "Data already cached and fresh: " << name << endl;
@@ -375,6 +407,7 @@ void CS::handleInsertRequest(CSInsertRequest *request) {
         }
         // Remove stale entry
         removeEntry(name);
+        totalExpired++;
     }
 
     // Check space and evict if necessary
@@ -443,6 +476,18 @@ void CS::bypassVehicleEntries(const std::string &vehicleId) {
                 << " from vehicle " << vehicleId << endl;
         removeEntry(name);
     }
+}
+
+long CS::purgeFromSender(const std::string &senderId) {
+    // TRIDENT prong 2: drop every cached Data whose transmitter (stamped on the
+    // frame when it was received) is the quarantined sender.
+    std::vector<std::string> toRemove;
+    for (const auto &entry : entries)
+        if (entry.second->data &&
+            std::string(entry.second->data->getSenderId()) == senderId)
+            toRemove.push_back(entry.first);
+    for (const std::string &name : toRemove) removeEntry(name);
+    return (long)toRemove.size();
 }
 
 } // namespace veremivndn

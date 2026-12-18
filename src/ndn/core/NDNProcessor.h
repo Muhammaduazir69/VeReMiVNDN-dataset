@@ -11,6 +11,8 @@
 #include "../tables/FIB.h"
 #include "../tables/CS.h"
 #include <map>
+#include <deque>
+#include <unordered_set>
 #include <vector>
 #include <string>
 
@@ -44,7 +46,9 @@ protected:
     // Configuration
     bool enableCaching;
     bool enableSignatureVerification;
+    bool rejectUnroutedInterests = false;
     bool enableTridentAdmission = false;   // TRIDENT prong 2: cache admission
+    long tridentCacheRejects = 0;
     simtime_t signatureVerificationDelay;
     std::string forwardingStrategy;
 
@@ -55,6 +59,12 @@ protected:
 
     // Transaction management for async operations
     std::map<int, PendingTransaction> pendingTransactions;
+    // Dead Nonce List (NFD): (name, nonce) pairs seen within one Interest
+    // lifetime, so a late copy of an already-handled Interest is dropped.
+    std::unordered_set<std::string> deadNonces;
+    std::deque<std::pair<simtime_t, std::string>> deadNonceQueue;
+    long deadNonceDrops = 0;
+    long unsolicitedData = 0;
     int nextTransactionId;
 
     // Statistics signals

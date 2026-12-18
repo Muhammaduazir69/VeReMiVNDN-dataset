@@ -1,398 +1,254 @@
 //
-// VeReMiVNDN - ML Evasion Attack Implementation
+// VeReMiVNDN - Machine Learning Evasion (problem-space, detector-aware)
+// See MLEvasion.h for the threat model.
 //
 
 #include "MLEvasion.h"
-#include <sstream>
+#include <algorithm>
+#include <climits>
 #include <cmath>
 
 namespace veremivndn {
 
 Define_Module(MLEvasion);
 
-MLEvasion::MLEvasion()
-    : adversarialPattern(true), technique(EvasionTechnique::GRADIENT_BASED),
-      targetModel(TargetModel::RANDOM_FOREST), perturbationLevel(0.3),
-      mimicBenign(true), adversarialExamplesGenerated(0), featuresPerturbated(0),
-      evasionAttempts(0), successfulEvasions(0) {
-}
+static double squash(double v, double scale) { return v / (v + scale); }
+static double sigmoid(double z) { return 1.0 / (1.0 + std::exp(-z)); }
+
+MLEvasion::MLEvasion() {}
 
 MLEvasion::~MLEvasion() {
+    cancelAndDelete(emitTimer);
+    cancelAndDelete(adaptTimer);
 }
 
 void MLEvasion::initialize(int stage) {
     AttackBase::initialize(stage);
+    if (stage != 0) return;
 
-    if (stage == 0) {
-        // Parse attack-specific parameters
-        adversarialPattern = getParameterBool("adversarialPattern", true);
-        perturbationLevel = getParameterDouble("perturbationLevel", 0.3);
-        mimicBenign = getParameterBool("mimicBenign", true);
+    // Initial theta: an unshaped, periodic pollution flood.
+    umal    = getParameterDouble("initialRate", 20.0);
+    rho     = 0.0;
+    cv      = getParameterDouble("initialCv", 0.05);
+    rateMax = getParameterDouble("rateMax", 20.0);
+    rhoMax  = getParameterDouble("rhoMax", 0.9);
+    cvMax   = getParameterDouble("cvMax", 1.5);
+    uMin    = getParameterDouble("minMaliciousRate", 2.0);
+    stepSize = getParameterDouble("epsilon", 0.05);
+    pgdSteps = getParameterInt("pgdSteps", 10);
+    adaptPeriod   = getParameterDouble("adaptPeriod", 2.0);
+    featureWindow = getParameterDouble("featureWindow", 2.0);
+    targetPrefix  = getParameter("targetPrefix", "/content");
+    poolSize    = getParameterInt("unpopularPoolSize", 4000);
+    catalogSize = getParameterInt("catalogSize", 200);
+    zipfAlpha   = getParameterDouble("catalogZipfAlpha", 0.9);
 
-        // Parse evasion technique
-        std::string techniqueStr = getParameter("evasionTechnique", "gradient-based");
-        if (techniqueStr == "feature-manipulation") {
-            technique = EvasionTechnique::FEATURE_MANIPULATION;
-        } else if (techniqueStr == "pattern-obfuscation") {
-            technique = EvasionTechnique::PATTERN_OBFUSCATION;
-        } else if (techniqueStr == "mimicry") {
-            technique = EvasionTechnique::MIMICRY;
-        } else if (techniqueStr == "timing") {
-            technique = EvasionTechnique::TIMING_MANIPULATION;
-        } else {
-            technique = EvasionTechnique::GRADIENT_BASED;
-        }
+    // Gray-box surrogate. The attacker knows which traffic statistics a monitor
+    // uses (they are published) but not the trained weights, so it assumes a
+    // logistic decision that grows with request rate, miss rate and miss share
+    // and with inter-arrival regularity. Weights are a prior, not a copy of the
+    // deployed detector.
+    surW = { getParameterDouble("wReqRate", 4.0), getParameterDouble("wMissRate", 4.0),
+             getParameterDouble("wMissShare", 2.0), getParameterDouble("wRegularity", 3.0) };
+    surB = getParameterDouble("surrogateBias", -5.0);
 
-        // Parse target model
-        std::string modelStr = getParameter("targetModel", "RandomForest");
-        if (modelStr == "NeuralNetwork") {
-            targetModel = TargetModel::NEURAL_NETWORK;
-        } else if (modelStr == "SVM") {
-            targetModel = TargetModel::SVM;
-        } else if (modelStr == "DecisionTree") {
-            targetModel = TargetModel::DECISION_TREE;
-        } else if (modelStr == "Ensemble") {
-            targetModel = TargetModel::ENSEMBLE;
-        } else {
-            targetModel = TargetModel::RANDOM_FOREST;
-        }
-
-        // Register signals
-        adversarialExamplesSignal = registerSignal("adversarialExamples");
-        evasionSuccessSignal = registerSignal("evasionSuccess");
-        featurePerturbationSignal = registerSignal("featurePerturbation");
-
-        adversarialExamplesGenerated = 0;
-        featuresPerturbated = 0;
-        evasionAttempts = 0;
-        successfulEvasions = 0;
-
-        EV_INFO << "MLEvasion attack initialized at node " << nodeIdentifier
-                << ", technique: " << (int)technique
-                << ", target model: " << (int)targetModel
-                << ", perturbation level: " << perturbationLevel << endl;
+    double norm = 0.0;
+    for (int k = 1; k <= catalogSize; ++k) norm += 1.0 / std::pow((double)k, zipfAlpha);
+    double acc = 0.0;
+    for (int k = 1; k <= catalogSize; ++k) {
+        acc += (1.0 / std::pow((double)k, zipfAlpha)) / norm;
+        zipfCdf.push_back(acc);
     }
+
+    rate = umal;
+    initialSurrogate = surrogate(featuresOf(umal, rho, cv));
+    surrogateScoreSignal = registerSignal("mlEvasionSurrogate");
+    rateSignal = registerSignal("mlEvasionRate");
+    rhoSignal  = registerSignal("mlEvasionRho");
+    cvSignal   = registerSignal("mlEvasionCv");
+    project();
 }
 
 void MLEvasion::handleMessage(cMessage *msg) {
-    AttackBase::handleMessage(msg);
+    if (msg == emitTimer) {
+        if (attackActive) emitOne();
+        scheduleAt(simTime() + nextGap(), emitTimer);
+    }
+    else if (msg == adaptTimer) {
+        if (attackActive) adapt();
+        scheduleAt(simTime() + adaptPeriod, adaptTimer);
+    }
+    else {
+        AttackBase::handleMessage(msg);
+    }
+}
+
+void MLEvasion::startAttack() {
+    logAttackEvent("START", "Detector-aware evasion (cache-pollution objective)");
+    if (!emitTimer) {
+        emitTimer = new cMessage("mlEvasionEmit");
+        scheduleAt(simTime() + nextGap(), emitTimer);
+    }
+    if (!adaptTimer) {
+        adaptTimer = new cMessage("mlEvasionAdapt");
+        scheduleAt(simTime() + adaptPeriod, adaptTimer);
+    }
+    stats.attacksLaunched++;
+}
+
+void MLEvasion::stopAttack() {
+    logAttackEvent("STOP", "malicious=" + std::to_string(maliciousSent) +
+                           " camouflage=" + std::to_string(camouflageSent));
+    cancelAndDelete(emitTimer);   emitTimer = nullptr;
+    cancelAndDelete(adaptTimer);  adaptTimer = nullptr;
+}
+
+// Emission is driven by emitTimer; the base tick has nothing extra to do.
+void MLEvasion::executeAttack() {}
+
+// The attacker shapes what it emits; it does not tamper with forwarded packets.
+cMessage* MLEvasion::manipulatePacket(cMessage *msg) { return msg; }
+
+double MLEvasion::nextGap() {
+    // Gamma-distributed gaps with mean 1/r and coefficient of variation cv.
+    // cv -> 0 is periodic (the unshaped flood); cv = 1 is Poisson, which is what
+    // a benign consumer's exponential request timer produces.
+    double mean = 1.0 / std::max(1e-3, rate);
+    if (cv < 0.05) return mean;
+    double k = 1.0 / (cv * cv);
+    return gamma_d(k, mean / k);
+}
+
+int MLEvasion::drawCatalogItem() {
+    double u = uniform(0.0, 1.0);
+    auto it = std::lower_bound(zipfCdf.begin(), zipfCdf.end(), u);
+    return std::min((int)std::distance(zipfCdf.begin(), it), catalogSize - 1);
+}
+
+void MLEvasion::emitOne() {
+    bool malicious = uniform(0.0, 1.0) >= rho;
+    std::string name;
+    if (malicious) {
+        // Unpopular, never-repeated-in-practice names: each one is a cache miss
+        // upstream and, once admitted, displaces a popular entry.
+        name = targetPrefix + "/item/" + std::to_string(10000 + intuniform(0, poolSize - 1));
+        ++maliciousSent;
+    } else {
+        // Camouflage: a request indistinguishable from benign catalog demand.
+        static const char *prefixes[3] = {"/traffic", "/info", "/content"};
+        int item = drawCatalogItem();
+        name = std::string(prefixes[item % 3]) + "/item/" + std::to_string(item);
+        ++camouflageSent;
+    }
+    InterestPacket *interest = new InterestPacket();
+    interest->setName(name.c_str());
+    interest->setNonce(intrand(INT_MAX));
+    interest->setInterestLifetime(4.0);
+    interest->setTimestamp(simTime());
+    interest->setHopCount(0);
+    send(interest, "ndnOut");
+    stats.packetsGenerated++;
+
+    emitted.push_back({simTime(), malicious});
+    while (!emitted.empty() && (simTime() - emitted.front().first).dbl() > featureWindow)
+        emitted.pop_front();
+}
+
+std::vector<double> MLEvasion::featuresOf(double u, double p, double c) const {
+    double r = u / std::max(1e-6, 1.0 - p);
+    // Same transforms the monitor applies (FeatureExtractor::getPlaneVector):
+    //   t_reqrate   = squash(Interests/s, 50)
+    //   c_evictrate = squash(misses/s, 20)
+    //   c_missrate  = share of the subject's Interests that miss
+    //   c_proberegularity = 1 / (1 + CV of inter-arrival gaps)
+    // Unpopular names always miss; popular catalog names hit with the benign
+    // hit ratio hPop observed in the baseline campaign.
+    const double hPop = 0.28;   // benign catalog hit ratio measured on the baseline
+    double missShare = (1.0 - p) + p * (1.0 - hPop);
+    return { squash(r, 50.0), squash(r * missShare, 20.0), missShare, 1.0 / (1.0 + c) };
+}
+
+double MLEvasion::surrogate(const std::vector<double> &phi) const {
+    double z = surB;
+    for (size_t i = 0; i < phi.size(); ++i) z += surW[i] * phi[i];
+    return sigmoid(z);
+}
+
+void MLEvasion::project() {
+    // Box constraints on theta = (u, rho, c). u >= uMin keeps the adversarial
+    // objective alive; rho <= 1 - u / rMax keeps the total rate r within the
+    // radio budget rMax.
+    umal = std::max(uMin, std::min(rateMax, umal));
+    cv   = std::max(0.0, std::min(cvMax, cv));
+    rho  = std::max(0.0, std::min(std::min(rhoMax, 1.0 - umal / rateMax), rho));
+    rate = umal / std::max(1e-6, 1.0 - rho);
+}
+
+void MLEvasion::adapt() {
+    // Operating point: the behavior the attacker actually realized over the last
+    // featureWindow seconds, not the nominal target, so MAC and timer effects
+    // are part of what it optimizes against.
+    if (emitted.size() >= 3) {
+        double W = featureWindow;
+        double realizedRate = emitted.size() / W;
+        long mal = 0;
+        for (auto &e : emitted) if (e.second) ++mal;
+        double realizedRho = 1.0 - (double)mal / emitted.size();
+        std::vector<double> gaps;
+        for (size_t i = 1; i < emitted.size(); ++i)
+            gaps.push_back((emitted[i].first - emitted[i-1].first).dbl());
+        double m = 0.0; for (double g : gaps) m += g; m /= gaps.size();
+        double v = 0.0; for (double g : gaps) v += (g - m) * (g - m); v /= gaps.size();
+        double realizedCv = (m > 1e-9) ? std::sqrt(v) / m : 0.0;
+        // Blend: correct the nominal theta by the realization error.
+        double realizedU = realizedRate * (1.0 - realizedRho);
+        umal += 0.5 * (realizedU - umal);
+        rho  += 0.5 * (realizedRho - rho);
+        cv   += 0.5 * (realizedCv - cv);
+        project();
+    }
+
+    // Projected sign-gradient DESCENT on the surrogate score s(theta): the goal
+    // is a benign-looking decision, so every step subtracts the gradient sign.
+    const double width[3] = { rateMax - uMin, rhoMax, cvMax };
+    for (int it = 0; it < pgdSteps; ++it) {
+        double base = surrogate(featuresOf(umal, rho, cv));
+        double th[3] = { umal, rho, cv };
+        double g[3];
+        for (int d = 0; d < 3; ++d) {
+            double h = 1e-4 * std::max(1e-3, width[d]);
+            double tp[3] = { th[0], th[1], th[2] };
+            tp[d] += h;
+            g[d] = (surrogate(featuresOf(tp[0], tp[1], tp[2])) - base) / h;
+        }
+        for (int d = 0; d < 3; ++d) {
+            double sgn = (g[d] > 0) - (g[d] < 0);
+            th[d] -= stepSize * width[d] * sgn;       // descent, not ascent
+        }
+        umal = th[0]; rho = th[1]; cv = th[2];
+        project();
+    }
+
+    lastSurrogate = surrogate(featuresOf(umal, rho, cv));
+    if (firstSurrogate < 0) firstSurrogate = initialSurrogate;
+    ++adaptations;
+    emit(surrogateScoreSignal, lastSurrogate);
+    emit(rateSignal, rate);
+    emit(rhoSignal, rho);
+    emit(cvSignal, cv);
 }
 
 void MLEvasion::finish() {
     AttackBase::finish();
-    recordScalar("adversarialExamplesGenerated", adversarialExamplesGenerated);
-    recordScalar("featuresPerturbated", featuresPerturbated);
-    recordScalar("evasionAttempts", evasionAttempts);
-    recordScalar("successfulEvasions", successfulEvasions);
-    recordScalar("evasionRate", getEvasionRate());
-}
-
-void MLEvasion::startAttack() {
-    EV_INFO << "Starting ML Evasion attack at node " << nodeIdentifier << endl;
-    logAttackEvent("START", "ML evasion attack initiated against " +
-                           std::to_string((int)targetModel) + " model");
-}
-
-void MLEvasion::stopAttack() {
-    EV_INFO << "Stopping ML Evasion attack at node " << nodeIdentifier << endl;
-    logAttackEvent("STOP", "Adversarial examples: " + std::to_string(adversarialExamplesGenerated) +
-                           ", Evasion rate: " + std::to_string(getEvasionRate()));
-
-    featureValues.clear();
-    perturbations.clear();
-}
-
-void MLEvasion::executeAttack() {
-    if (!shouldExecuteBasedOnIntensity()) {
-        return;
-    }
-
-    // Apply evasion technique
-    switch (technique) {
-        case EvasionTechnique::GRADIENT_BASED:
-            applyGradientBasedPerturbation();
-            break;
-
-        case EvasionTechnique::FEATURE_MANIPULATION:
-            manipulateFeatures();
-            break;
-
-        case EvasionTechnique::PATTERN_OBFUSCATION:
-            obfuscatePatterns();
-            break;
-
-        case EvasionTechnique::MIMICRY:
-            mimicBenignBehavior();
-            break;
-
-        case EvasionTechnique::TIMING_MANIPULATION:
-            manipulateTiming();
-            break;
-    }
-
-    // Generate adversarial example
-    if (uniform(0, 1) < 0.3) {  // 30% chance
-        cMessage *adversarial = generateAdversarialExample();
-        if (adversarial) {
-            send(adversarial, "ndnOut");
-        }
-    }
-
-    // Periodically optimize evasion
-    if ((int)simTime().dbl() % 5 == 0) {
-        optimizeEvasion();
-    }
-}
-
-cMessage* MLEvasion::generateAdversarialExample() {
-    // Generate adversarial packet that evades ML detection
-    InterestPacket *adversarial = new InterestPacket("AdversarialInterest");
-
-    // Craft name with perturbations
-    std::stringstream ss;
-    ss << "/adversarial/" << adversarialExamplesGenerated
-       << "/perturb/" << perturbationLevel;
-    adversarial->setName(ss.str().c_str());
-
-    adversarial->setNonce(intuniform(1, 2000000000));
-    adversarial->setHopCount(0);
-    adversarial->setInterestLifetime(4.0);
-    adversarial->setTimestamp(simTime());
-
-    adversarialExamplesGenerated++;
-    emit(adversarialExamplesSignal, 1L);
-    stats.packetsGenerated++;
-
-    // Check if evasion successful (simulated)
-    evasionAttempts++;
-    if (uniform(0, 1) < (1.0 - perturbationLevel)) {  // Lower perturbation = higher success
-        successfulEvasions++;
-        emit(evasionSuccessSignal, 1L);
-        EV_WARN << "ML EVASION SUCCESS: Adversarial example evaded detection" << endl;
-    }
-
-    EV_DEBUG << "Generated adversarial example: " << adversarialExamplesGenerated << endl;
-
-    return adversarial;
-}
-
-void MLEvasion::applyGradientBasedPerturbation() {
-    // Apply gradient-based perturbations to features
-    // Simulates FGSM (Fast Gradient Sign Method) or similar
-
-    std::vector<std::string> features = {
-        "packetRate", "pitOccupancy", "interestRate", "dataRate", "cacheHitRatio"
-    };
-
-    for (const auto &feature : features) {
-        double perturbation = calculatePerturbation(feature);
-        perturbateFeature(feature, perturbation);
-    }
-
-    EV_DEBUG << "Applied gradient-based perturbations to " << features.size() << " features" << endl;
-}
-
-void MLEvasion::manipulateFeatures() {
-    // Directly manipulate specific features to evade detection
-
-    // Manipulate packet rate to appear benign
-    perturbateFeature("packetRate", -perturbationLevel * 50);
-
-    // Manipulate PIT occupancy
-    perturbateFeature("pitOccupancy", perturbationLevel * 10);
-
-    // Add noise to timing features
-    perturbateFeature("interArrivalTime", uniform(-perturbationLevel, perturbationLevel));
-
-    featuresPerturbated += 3;
-    emit(featurePerturbationSignal, 3L);
-
-    EV_DEBUG << "Manipulated features for evasion" << endl;
-}
-
-void MLEvasion::obfuscatePatterns() {
-    // Obfuscate attack patterns by adding randomness
-
-    // Vary attack intensity
-    double obfuscatedIntensity = intensity + uniform(-0.2, 0.2);
-    obfuscatedIntensity = std::max(0.1, std::min(1.0, obfuscatedIntensity));
-
-    // Add random delays
-    double randomDelay = uniform(0, perturbationLevel);
-
-    EV_DEBUG << "Obfuscated attack pattern with intensity: " << obfuscatedIntensity
-             << ", delay: " << randomDelay << endl;
-
-    stats.packetsModified++;
-}
-
-void MLEvasion::mimicBenignBehavior() {
-    // Mimic benign traffic patterns to evade detection
-
-    if (!mimicBenign) return;
-
-    // Reduce attack rate to match benign traffic
-    double benignRate = 10.0;  // Normal benign packet rate
-    double mimicProbability = benignRate / (benignRate + intensity * 100);
-
-    if (uniform(0, 1) < mimicProbability) {
-        // Act benign this cycle
-        EV_DEBUG << "Mimicking benign behavior" << endl;
-        return;
-    }
-
-    // Mix malicious packets with benign-looking ones
-    if (uniform(0, 1) < 0.5) {
-        stats.packetsGenerated++;
-        EV_DEBUG << "Generated benign-looking packet for mimicry" << endl;
-    }
-}
-
-void MLEvasion::manipulateTiming() {
-    // Manipulate timing characteristics to evade temporal features
-
-    // Add jitter to timing
-    double jitter = uniform(0, perturbationLevel * 0.1);
-
-    // Vary inter-arrival times
-    perturbateFeature("interArrivalTime", jitter);
-
-    EV_DEBUG << "Manipulated timing with jitter: " << jitter << endl;
-}
-
-void MLEvasion::perturbateFeature(const std::string &featureName, double delta) {
-    // Apply perturbation to specific feature
-    featureValues[featureName] += delta;
-    perturbations.push_back(delta);
-
-    featuresPerturbated++;
-    emit(featurePerturbationSignal, 1L);
-
-    EV_TRACE << "Perturbated feature '" << featureName << "' by " << delta << endl;
-}
-
-double MLEvasion::calculatePerturbation(const std::string &featureName) {
-    // Calculate optimal perturbation for the feature
-    // Simplified - in reality would use gradient information
-
-    double epsilon = perturbationLevel;
-    double sign = (uniform(0, 1) < 0.5) ? -1.0 : 1.0;
-
-    return sign * epsilon * uniform(0.5, 1.5);
-}
-
-bool MLEvasion::isDetectable(const std::map<std::string, double> &features) {
-    // Simplified detectability check
-    // In reality would query actual ML model
-
-    double anomalyScore = 0.0;
-
-    for (const auto &entry : features) {
-        anomalyScore += std::abs(entry.second);
-    }
-
-    double threshold = 100.0 * (1.0 - perturbationLevel);
-    return (anomalyScore > threshold);
-}
-
-void MLEvasion::optimizeEvasion() {
-    // Optimize evasion strategy based on success rate
-    double currentEvasionRate = getEvasionRate();
-
-    EV_DEBUG << "Optimizing evasion strategy. Current rate: " << currentEvasionRate << endl;
-
-    // Adjust perturbation level based on success
-    if (currentEvasionRate < 0.5) {
-        // Need more evasion - increase perturbation
-        perturbationLevel = std::min(1.0, perturbationLevel * 1.1);
-    } else if (currentEvasionRate > 0.8) {
-        // Very successful - can reduce perturbation
-        perturbationLevel = std::max(0.1, perturbationLevel * 0.9);
-    }
-
-    EV_DEBUG << "Adjusted perturbation level to: " << perturbationLevel << endl;
-}
-
-double MLEvasion::calculateEvasionScore() {
-    // Calculate overall evasion effectiveness score
-    if (evasionAttempts == 0) return 0.0;
-
-    double successRate = (double)successfulEvasions / evasionAttempts;
-    double coverageScore = std::min(1.0, adversarialExamplesGenerated / 100.0);
-
-    return (successRate * 0.7) + (coverageScore * 0.3);
-}
-
-double MLEvasion::getEvasionRate() const {
-    if (evasionAttempts == 0) return 0.0;
-    return (double)successfulEvasions / evasionAttempts;
-}
-
-cMessage* MLEvasion::manipulatePacket(cMessage *msg) {
-    // CRITICAL: Intercept packets and apply adversarial perturbations to evade ML-based IDS
-
-    InterestPacket *interest = dynamic_cast<InterestPacket*>(msg);
-    DataPacket *data = dynamic_cast<DataPacket*>(msg);
-
-    if (!interest && !data) {
-        return msg;  // Unknown packet type
-    }
-
-    // Attack based on probability (intensity)
-    if (!shouldExecuteBasedOnIntensity()) {
-        return msg;
-    }
-
-    evasionAttempts++;
-
-    // Apply ML evasion perturbations to packets
-    if (interest) {
-        std::string name = interest->getName();
-
-        // Apply small adversarial perturbations to Interest features
-        // Modify timing slightly
-        double timingPerturbation = uniform(-0.01, 0.01);
-        interest->setTimestamp(interest->getTimestamp() + timingPerturbation);
-
-        // Modify priority slightly to evade detection patterns
-        int currentPriority = interest->getPriority();
-        interest->setPriority(std::max(0, std::min(10, currentPriority + intuniform(-1, 1))));
-
-        // Modify interest lifetime slightly
-        simtime_t lifetime = interest->getInterestLifetime();
-        interest->setInterestLifetime(lifetime.dbl() * (1.0 + uniform(-0.05, 0.05)));
-
-        adversarialExamplesGenerated++;
-        emit(adversarialExamplesSignal, 1L);
-        stats.packetsModified++;
-
-        EV_WARN << "ML_EVASION: Applied adversarial perturbations to Interest '" << name << "'" << endl;
-    }
-    else if (data) {
-        std::string name = data->getName();
-
-        // Apply adversarial perturbations to Data features
-        // Perturb trust score slightly
-        double trust = data->getTrustScore();
-        data->setTrustScore(std::max(0.0, std::min(1.0, trust + uniform(-0.05, 0.05))));
-
-        // Perturb freshness slightly
-        simtime_t freshness = data->getFreshnessPeriod();
-        data->setFreshnessPeriod(freshness.dbl() * (1.0 + uniform(-0.1, 0.1)));
-
-        adversarialExamplesGenerated++;
-        stats.packetsModified++;
-
-        EV_WARN << "ML_EVASION: Applied adversarial perturbations to Data '" << name << "'" << endl;
-    }
-
-    // Track evasion success
-    if (uniform(0, 1) < 0.6) {  // 60% evasion success rate
-        successfulEvasions++;
-        emit(evasionSuccessSignal, 1L);
-    }
-
-    return msg;
+    recordScalar("mlEvasionMaliciousSent", maliciousSent);
+    recordScalar("mlEvasionCamouflageSent", camouflageSent);
+    recordScalar("mlEvasionAdaptations", adaptations);
+    recordScalar("mlEvasionFinalRate", rate);
+    recordScalar("mlEvasionFinalMaliciousRate", umal);
+    recordScalar("mlEvasionFinalRho", rho);
+    recordScalar("mlEvasionFinalCv", cv);
+    recordScalar("mlEvasionSurrogateInitial", firstSurrogate < 0 ? 0.0 : firstSurrogate);
+    recordScalar("mlEvasionSurrogateFinal", lastSurrogate);
 }
 
 } // namespace veremivndn

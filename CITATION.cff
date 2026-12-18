@@ -4,8 +4,11 @@ title: >-
   Named Data Networking Using the JubST SUMO Scenario
 message: >-
   If you use this dataset or the simulator that produced it,
-  please cite the IEEE Access article below.
+  please cite the IEEE Access article below. Use release v1.1.0;
+  v1.0.0 has known defects listed in docs/v1.1/ERRATUM_v1.0.0.md.
 type: dataset
+version: 1.1.0
+date-released: '2026-12-18'
 authors:
   - given-names: Bassma G.
     family-names: Aldahlan

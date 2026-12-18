@@ -21,6 +21,10 @@ RadioJamming::RadioJamming()
 RadioJamming::~RadioJamming() {
     cancelAndDelete(jammingToggleMsg);
     cancelAndDelete(sweepMsg);
+    // A vehicle that TraCI removes mid-run is destroyed without finish(); its
+    // footprint must leave the registry with it, or it keeps jamming as a ghost
+    // at its last position.
+    JammingMedium::instance().clear(nodeIdentifier);
 }
 
 void RadioJamming::initialize(int stage) {
@@ -80,7 +84,9 @@ void RadioJamming::handleMessage(cMessage *msg) {
 
 void RadioJamming::finish() {
     AttackBase::finish();
-    recordScalar("packetsJammed", packetsJammed);
+    // Interference ticks, not frames: the frames actually lost are counted by
+    // the receivers (VehicleController framesLostToJamming).
+    recordScalar("jammingTicks", packetsJammed);
     recordScalar("transmissionsPrevented", transmissionsPrevented);
     recordScalar("totalJammingTime", totalJammingTime.dbl());
     recordScalar("jammingDutyCycle", dutyCycle);
@@ -112,6 +118,7 @@ void RadioJamming::stopAttack() {
     logAttackEvent("STOP", "Packets jammed: " + std::to_string(packetsJammed));
 
     disableJamming();
+    JammingMedium::instance().clear(nodeIdentifier);
     cancelAndDelete(jammingToggleMsg);
     jammingToggleMsg = nullptr;
     cancelAndDelete(sweepMsg);
@@ -119,6 +126,10 @@ void RadioJamming::stopAttack() {
 }
 
 void RadioJamming::executeAttack() {
+    // The jammer moves with its vehicle: refresh the published position on
+    // every tick while the footprint is active.
+    if (jammingActive) publishJammingState();
+
     if (!shouldExecuteBasedOnIntensity()) {
         return;
     }
@@ -198,7 +209,6 @@ void RadioJamming::performConstantJamming() {
 
         packetsJammed++;
         emit(packetsJammedSignal, 1L);
-        stats.packetsGenerated++;
 
         EV_DEBUG << "Constant jamming: packets jammed=" << packetsJammed << endl;
     }
@@ -215,7 +225,6 @@ void RadioJamming::performReactiveJamming() {
         packetsJammed++;
         transmissionsPrevented++;
         emit(packetsJammedSignal, 1L);
-        stats.packetsGenerated++;
 
         EV_WARN << "Reactive jamming triggered: blocked transmission" << endl;
 
@@ -236,7 +245,6 @@ void RadioJamming::performDeceptiveJamming() {
 
         packetsJammed++;
         emit(packetsJammedSignal, 1L);
-        stats.packetsGenerated++;
 
         EV_DEBUG << "Deceptive jamming: fake packet sent" << endl;
     }
@@ -249,7 +257,6 @@ void RadioJamming::performRandomJamming() {
 
         packetsJammed++;
         emit(packetsJammedSignal, 1L);
-        stats.packetsGenerated++;
     }
 }
 
@@ -266,7 +273,6 @@ void RadioJamming::performSweepJamming() {
 
     packetsJammed++;
     emit(packetsJammedSignal, 1L);
-    stats.packetsGenerated++;
 
     EV_DEBUG << "Sweep jamming: channel=" << currentSweepChannel << endl;
 }
@@ -283,47 +289,9 @@ void RadioJamming::generateInterference() {
 }
 
 cMessage* RadioJamming::manipulatePacket(cMessage *msg) {
-    // CRITICAL: This is what actually affects packets flowing through!
-    // Without this, jamming only generates interference signals but doesn't block traffic
-
-    if (!jammingActive) {
-        // Jamming not active, forward normally
-        return AttackBase::manipulatePacket(msg);
-    }
-
-    // Decision: DROP or DELAY based on jamming type and duty cycle
-    double dropProbability = dutyCycle * 0.75;  // 60-80% drop rate for high duty cycle
-
-    if (uniform(0, 1) < dropProbability) {
-        // DROP the packet - simulate complete interference
-        EV_WARN << "JAMMED: Dropping packet " << msg->getName()
-                << " due to radio interference" << endl;
-
-        delete msg;
-        packetsJammed++;
-        transmissionsPrevented++;
-        stats.packetsDropped++;
-        emit(packetsJammedSignal, 1L);
-
-        return nullptr;  // Packet dropped
-    }
-    else if (uniform(0, 1) < 0.4) {
-        // DELAY the packet - simulate degraded channel
-        double delayAmount = uniform(0.2, 0.5);  // 200-500ms delay
-
-        EV_WARN << "JAMMED: Delaying packet " << msg->getName()
-                << " by " << delayAmount << "s due to interference" << endl;
-
-        packetsJammed++;
-        stats.packetsModified++;
-        emit(packetsJammedSignal, 1L);
-
-        // Send delayed via separate gate handling
-        sendDelayed(msg, delayAmount, "ndnOut");
-        return nullptr;  // Already handled
-    }
-
-    // Otherwise forward normally (survived jamming)
+    // The jammer's own application traffic is left alone. Dropping it, as an
+    // earlier version did, made a jammer look like an unusually quiet vehicle,
+    // which a detector could learn instead of the jamming itself.
     return msg;
 }
 
@@ -353,6 +321,7 @@ void RadioJamming::publishJammingState() {
     st.range     = jammingRange;
     st.powerDbm  = jammingPower;
     st.active    = jammingActive;
+    st.maxLoss   = intensity;    // the configured attack intensity I (was a hard-coded 0.85)
 
     jammingNodePosition(getParentModule(), st.x, st.y);
 

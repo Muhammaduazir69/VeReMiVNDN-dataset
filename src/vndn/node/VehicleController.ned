@@ -9,6 +9,14 @@ simple VehicleController
 {
     parameters:
         @class(veremivndn::VehicleController);
+        // Content production latency (assembly and signing) of the producer app.
+        double producerDelay @unit(s) = default(0s);
+        // Requests issued before this time are sent but not counted in the
+        // consumer metrics (ISR, safety ISR, poisoned/stale deliveries), so
+        // that every scenario is measured over the same attack window.
+        double metricsStartTime @unit(s) = default(35s);
+        // Suppression timer of a Content Store answer to an overheard Interest.
+        double cacheAnswerDeferMax @unit(s) = default(2ms);
 
         string vehicleId;
         bool isContentProducer;
@@ -27,6 +35,9 @@ simple VehicleController
         // Vehicles relay overheard Interests for other nodes. Without this, a
         // Selective Forwarding attacker is never on anybody's forwarding path.
         bool isForwarder = default(false);
+        // On-off content-integrity adversary (0 = continuous)
+        double onOffPeriod @unit(s) = default(0s);
+        double onOffDuty = default(1.0);
 
         // Shared content catalogue. Consumers draw names from a Zipf-popular
         // catalogue so that repeat requests are possible and the Content Store
@@ -39,12 +50,27 @@ simple VehicleController
         double uniqueNameFraction = default(0.25);
         // Maximum relay hops for an overheard Interest (broadcast-storm guard).
         int    maxRelayHops       = default(3);
+        // Consumer-side validity rule. true (TRIDENT default): only RSU-signed
+        // Data counts as a satisfaction. false: any Data whose signature verifies
+        // against its stated signer counts, which is the NDN rule and lets honest
+        // vehicle producers satisfy consumers outside RSU coverage.
+        bool   validDataRequiresRsuSigner = default(true);
 
         // ---- TrustNet position-falsification (VeReMi taxonomy) ----
         // posAttackType: 0 benign, 1 ConstantPosition, 2 ConstantOffset,
         //                4 RandomPosition, 8 RandomOffset, 16 EventualStop.
         // posAttackerDensity: fraction of vehicles (by index) that become
         //                attackers of posAttackType in this run.
+        // ---- VeReMiVNDN v1.1 (defaults keep the earlier behaviour) -------
+        bool   v11ControlPlane = default(false);    // prefix announcements and designated next hop
+        string channelModel = default("unitdisk");  // "unitdisk" or "loadaware"
+        bool   answerUnknownNames = default(true);  // false: a producer serves only names that exist
+        double advInterval @unit(s) = default(2s);  // producer announcement period
+        double advLifetime @unit(s) = default(5s);  // lifetime carried by an announcement
+        int    advTtl = default(2);                 // re-advertisement hops
+        string nodeViewFile = default("");          // per-run node-view CSV ("" = off)
+        string nodeManifestFile = default("");      // per-run node manifest CSV ("" = off)
+        double nodeViewStart @unit(s) = default(0s);
         int posAttackType = default(0);
         double posAttackerDensity = default(0.0);
 

@@ -43,7 +43,7 @@ void ResilienceMonitor::initialize()
         std::string base = csvFile.substr(csvFile.find_last_of('/') + 1);
         csv = fopen(base.c_str(), "w");
     }
-    if (csv) fprintf(csv, "time,isr,Q\n");
+    if (csv) fprintf(csv, "time,isr,Q,isr_all\n");
 
     sampleTimer = new cMessage("resilienceSample");
     scheduleAt(simTime() + sampleInterval, sampleTimer);
@@ -63,30 +63,37 @@ void ResilienceMonitor::handleMessage(cMessage *msg)
     }
 }
 
-void ResilienceMonitor::pollConsumers(long &issued, long &satisfied)
+void ResilienceMonitor::pollConsumers(long &dIssued, long &dSatisfied, long &dIssuedAll, long &dSatisfiedAll)
 {
-    issued = 0; satisfied = 0;
+    // Per-vehicle deltas since the previous sample. Summing cumulative
+    // counters over the vehicles present at each sample (the earlier
+    // implementation) let a departing vehicle remove its whole history from
+    // the sum and corrupt that window. The service metric counts BENIGN
+    // vehicles only: an attacker's own requests failing under quarantine is
+    // the intended effect of the defense, not lost service.
+    dIssued = dSatisfied = dIssuedAll = dSatisfiedAll = 0;
     cModule *network = getSystemModule();
     for (cModule::SubmoduleIterator it(network); !it.end(); ++it) {
         cModule *mod = *it;
         if (std::string(mod->getName()) != "vehicle") continue;
-        cModule *ctrlMod = mod->getSubmodule("controller");
-        VehicleController *vc = dynamic_cast<VehicleController*>(ctrlMod);
+        VehicleController *vc = dynamic_cast<VehicleController*>(mod->getSubmodule("controller"));
         if (!vc) continue;
-        issued    += vc->getInterestsIssued();
-        satisfied += vc->getInterestsSatisfied();
+        long iss = vc->getInterestsIssued(), sat = vc->getInterestsSatisfied();
+        auto &pv = prevCounts[mod->getFullName()];
+        long di = iss - pv.first, ds = sat - pv.second;
+        pv = {iss, sat};
+        dIssuedAll += di; dSatisfiedAll += ds;
+        bool attacker = mod->hasPar("hasAttackModule") && mod->par("hasAttackModule").boolValue();
+        if (!attacker) { dIssued += di; dSatisfied += ds; }
     }
 }
 
 void ResilienceMonitor::sample()
 {
-    long issued = 0, satisfied = 0;
-    pollConsumers(issued, satisfied);
-
-    long dIssued    = issued - prevIssued;
-    long dSatisfied = satisfied - prevSatisfied;
-    prevIssued = issued;
-    prevSatisfied = satisfied;
+    long dIssued = 0, dSatisfied = 0, dIssuedAll = 0, dSatisfiedAll = 0;
+    pollConsumers(dIssued, dSatisfied, dIssuedAll, dSatisfiedAll);
+    double isrAll = (dIssuedAll > 0) ? (double)dSatisfiedAll / (double)dIssuedAll : lastISRAll;
+    lastISRAll = std::min(1.0, std::max(0.0, isrAll));
 
     double isr = (dIssued > 0) ? (double)dSatisfied / (double)dIssued : lastISR;
     if (isr < 0.0) isr = 0.0;
@@ -115,7 +122,7 @@ void ResilienceMonitor::sample()
     qs.push_back(q);
     emit(qSig, q);
 
-    if (csv) { fprintf(csv, "%.3f,%.5f,%.5f\n", now, isr, q); fflush(csv); }
+    if (csv) { fprintf(csv, "%.3f,%.5f,%.5f,%.5f\n", now, isr, q, lastISRAll); fflush(csv); }
 }
 
 void ResilienceMonitor::refreshDisplay() const
@@ -139,27 +146,45 @@ void ResilienceMonitor::finish()
         if (c > 0) baselineISR = s / c;
     }
 
-    // R = AURC : trapezoidal time-average of Q over [attackStart, end].
-    double area = 0.0, span = 0.0, rho = 1.0;
+    // R = AURC: trapezoidal time-average of Q over [attackStart, end of run];
+    // R_att: the same average restricted to the attack window [attackStart, attackEnd].
     double aS = attackStart.dbl(), aE = attackEnd.dbl();
-    double ttr = -1.0;
-    for (size_t i = 0; i + 1 < ts.size(); i++) {
-        if (ts[i] < aS) continue;
-        double dtSeg = ts[i+1] - ts[i];
-        double qAvg = 0.5 * (qs[i] + qs[i+1]);
-        area += qAvg * dtSeg;
-        span += dtSeg;
-    }
-    double R = (span > 0) ? area / span : 1.0;
+    auto aurc = [&](double lo, double hi) {
+        double area = 0.0, span = 0.0;
+        for (size_t i = 0; i + 1 < ts.size(); i++) {
+            if (ts[i] < lo || ts[i+1] > hi + 1e-9) continue;
+            double d = ts[i+1] - ts[i];
+            area += 0.5 * (qs[i] + qs[i+1]) * d;
+            span += d;
+        }
+        return span > 0 ? area / span : 1.0;
+    };
+    double R = aurc(aS, ts.empty() ? aS : ts.back());
+    double Ratt = aurc(aS, aE);
 
-    // rho = robustness : min Q during the attack window.
+    // rho: minimum of Q inside the attack window.
+    double rho = 1.0;
     for (size_t i = 0; i < ts.size(); i++)
-        if (ts[i] >= aS && ts[i] <= aE) rho = std::min(rho, qs[i]);
+        if (ts[i] > aS && ts[i] <= aE) rho = std::min(rho, qs[i]);
 
-    // TTR : first time after attackEnd that Q recovers to recoveryThreshold.
-    for (size_t i = 0; i < ts.size(); i++) {
-        if (ts[i] >= aE && qs[i] >= recoveryThreshold) { ttr = ts[i] - aE; break; }
+    // TTR (from onset) on the centered 3-sample mean Qbar of Q: if Qbar drops
+    // below the threshold within 10 s of onset, TTR is the first later time at
+    // which Qbar is back at or above it, minus the onset; 0 if no early drop;
+    // censored at (attackEnd - attackStart) if Qbar does not return in time.
+    // Identical to code/analyze_campaign.py, which is what the paper reports.
+    std::vector<double> qb(qs.size());
+    for (size_t i = 0; i < qs.size(); i++)
+        qb[i] = (i == 0 || i + 1 == qs.size()) ? qs[i] : (qs[i-1] + qs[i] + qs[i+1]) / 3.0;
+    double ttr = 0.0;
+    size_t idrop = ts.size();
+    for (size_t i = 0; i < ts.size(); i++)
+        if (ts[i] > aS && ts[i] <= aS + 10.0 && qb[i] < recoveryThreshold) { idrop = i; break; }
+    if (idrop < ts.size()) {
+        ttr = aE - aS;
+        for (size_t i = idrop + 1; i < ts.size() && ts[i] <= aE; i++)
+            if (qb[i] >= recoveryThreshold) { ttr = ts[i] - aS; break; }
     }
+    recordScalar("resilienceAttackWindow", Ratt);
 
     recordScalar("baselineISR", baselineISR);
     recordScalar("finalISR", lastISR);

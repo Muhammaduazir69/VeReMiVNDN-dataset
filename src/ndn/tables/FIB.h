@@ -76,7 +76,53 @@ public:
  * Main routing table for NDN
  */
 class FIB : public cSimpleModule {
+public:
+    // ---- VeReMiVNDN v1.1: routes learned from prefix announcements --------
+    // A learned route maps a name prefix to the neighbours that advertised it.
+    // Entries expire unless refreshed, and the table is bounded: when it is
+    // full the route closest to expiry is evicted, which is what a routing
+    // information flood exploits.
+    struct LearnedHop {
+        int cost = 0;
+        simtime_t expiry;
+        std::string origin;
+        int seq = 0;
+    };
+    struct LearnedRoute {
+        std::map<std::string, LearnedHop> hops;   // neighbour id -> hop
+        simtime_t installed;
+        std::string best;                         // current best neighbour
+    };
+    enum LearnResult { LR_IGNORED = 0, LR_REFRESHED, LR_UPDATED, LR_NEW };
+    LearnResult learnRoute(const std::string &prefix, const std::string &neighbor,
+                           int cost, const std::string &origin, int seq,
+                           double lifetime);
+    // Longest-prefix match over the learned routes. Returns "" when no live
+    // route exists. `exclude` is skipped (a node never designates the
+    // neighbour an Interest just came from).
+    std::string bestNextHop(const std::string &name, const std::string &exclude = "",
+                            int *costOut = nullptr);
+    void expireLearned();
+    int getLearnedSize() const { return (int)learned.size(); }
+    int getMaxLearned() const { return maxLearned; }
+    double meanLearnedCost() const;
+    long getRouteAdds() const { return routeAdds; }
+    long getRouteUpdates() const { return routeUpdates; }
+    long getBestChanges() const { return bestChanges; }
+    long getRouteExpirations() const { return routeExpirations; }
+    long getRouteEvictions() const { return routeEvictions; }
+    long getAnnouncementsProcessed() const { return announcementsProcessed; }
+    simtime_t meanLearnedAge() const;
 private:
+    std::map<std::string, LearnedRoute> learned;
+    int maxLearned = 500;
+    long routeAdds = 0, routeUpdates = 0, bestChanges = 0;
+    long routeExpirations = 0, routeEvictions = 0, announcementsProcessed = 0;
+    void recomputeBest(LearnedRoute &r);
+    void evictLearned();
+
+    bool adHocRelay = false;   // relay vehicle: may forward back out of the wireless face
+
     // FIB storage: prefix -> entry
     std::map<std::string, FIBEntry*> entries;
 
@@ -128,6 +174,8 @@ protected:
     virtual void handleAddRouteRequest(FIBAddRouteRequest *request);
 
 public:
+    bool isAdHocRelay() const { return adHocRelay; }
+
     FIB();
     virtual ~FIB();
 

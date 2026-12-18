@@ -30,6 +30,7 @@ simple TridentController
         // Hysteresis band (graceful, reversible quarantine)
         double tauQuarantine   = default(0.40);   // tau_T
         double tauReinstate    = default(0.55);   // tau_reinstate (> tau_T)
+        double tauEvidence     = default(0.50);   // dwell runs only while b_n >= tauEvidence
         double windowQuarantine @unit(s) = default(10s);  // W_quar dwell time
 
         bool enableMitigation = default(true);    // master switch for the 3 prongs

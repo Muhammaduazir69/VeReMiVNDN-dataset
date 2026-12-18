@@ -188,6 +188,15 @@ public:
 
     // Getters
     bool isAttackActive() const { return attackActive; }
+    // Called by the host controller for every frame it receives over the air,
+    // before the frame enters the local forwarder. Attacks that act on
+    // overheard traffic (replay capture, cache-probe timing) override it; the
+    // frame must not be modified or deleted.
+    virtual void onOverheard(cPacket *pkt) {}
+    // The attack start time, for the post-hoc label only.
+    double getAttackStart() const { return startTime.dbl(); }
+    // The configured end of the attack window (start for an open-ended one).
+    double getAttackStop() const { return (startTime + duration).dbl(); }
     double getIntensity() const { return intensity; }
     const AttackStatistics& getStatistics() const { return stats; }
     std::string getAttackType() const { return attackType; }

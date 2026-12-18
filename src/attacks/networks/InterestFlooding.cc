@@ -135,7 +135,9 @@ std::string InterestFlooding::generateUnpopularName() {
 
 int InterestFlooding::generateNonce() {
     if (useRandomNonce) {
-        return nonceDistribution(rng);
+        // v1.1: drawn from the module's OMNeT++ RNG so that a run is
+        // reproducible from its seed (std::random_device was not).
+        return intrand(INT_MAX);
     } else {
         return interestsGenerated;
     }

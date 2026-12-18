@@ -10,6 +10,8 @@
 #include "../../ndn/packets/NdnPackets_m.h"
 #include "../../ndn/core/NdnControlMessages_m.h"
 #include <vector>
+#include "DataOnAir.h"
+#include "../v11/V11Common.h"
 #include <string>
 
 using namespace omnetpp;
@@ -21,6 +23,17 @@ protected:
     // RSU identity
     std::string rsuId;
     int rsuIndex;
+    int beaconSeq = 0;
+    long framesLostToJamming = 0;
+    double producerDelay = 0.0;
+    // ---- VeReMiVNDN v1.1 (off by default) ----
+    bool v11ControlPlane = false, v11Channel = false, answerUnknownNames = true;
+    int v11CatalogSize = 200, advTtl = 3, advSeq = 0;
+    double advInterval = 1.0, advLifetime = 3.5;
+    cMessage *advTimer = nullptr;
+    long annOriginated = 0, framesLostChannel = 0;
+    DataOnAir dataOnAir;          // last time Data for a name was heard or sent
+    cModule *localCs = nullptr;
     std::vector<std::string> producedPrefixes;
 
     // Timers

@@ -13,6 +13,10 @@ simple NDNProcessor
         // Node identification
         int nodeId;
         string nodeType = default("ndn");
+        // NFD semantics for an Interest that cannot be forwarded: reject it,
+        // removing its PIT in-record, and NACK only the local application.
+        // Off by default so that existing campaigns are reproduced exactly.
+        bool rejectUnroutedInterests = default(false);
 
         // Configuration
         bool enableCaching = default(true);

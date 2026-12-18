@@ -1,11 +1,11 @@
 //
-// VeReMiVNDN - Replay Attack Implementation
+// VeReMiVNDN - Replay attack on overheard Data
 //
-// Attack #7: Interest/Content Replay
-// Layer: Application / Data
-// Description: Old Interest or Data packets are replayed to confuse consumers
-//              or fill caches with stale content, causing false situational awareness
-// Impact: Stale information delivery, false awareness, cache poisoning, outdated decisions
+// The attacker keeps copies of Data packets other producers broadcast under
+// the target prefix, holds each one past its freshness period, and then
+// re-broadcasts it unchanged: same name, payload, signer, signature and
+// producer timestamp. The signature still verifies, so a consumer with a
+// pending Interest for that name accepts content that is no longer fresh.
 //
 
 #ifndef __VEREMIVNDN_REPLAYATTACK_H
@@ -13,111 +13,48 @@
 
 #include "../AttackBase.h"
 #include "../../ndn/packets/NdnPackets_m.h"
-#include <map>
 #include <deque>
+#include <set>
+#include <string>
 
 namespace veremivndn {
 
-/**
- * Replay Target Type
- */
-enum class ReplayTarget {
-    INTEREST,           // Replay Interest packets
-    DATA,               // Replay Data packets
-    BOTH                // Replay both types
-};
-
-/**
- * Captured Packet Record
- */
-struct CapturedPacket {
-    cMessage *packet;
-    simtime_t captureTime;
-    std::string name;
-    int nonce;
-};
-
-/**
- * ReplayAttack
- *
- * Implements Replay Attack by capturing and replaying old packets
- * to cause stale information delivery and confusion.
- *
- * Attack Parameters (JSON):
- * - replayDelay: double - Delay before replay in seconds (default: 30)
- * - targetPrefix: string - Prefix to target (default: "/safety")
- * - ignoreTimestamp: bool - Replay despite old timestamp (default: true)
- * - replayCount: int - Times to replay each packet (default: 3)
- * - target: string - "interest", "data", or "both" (default: "both")
- */
 class ReplayAttack : public AttackBase
 {
-private:
-    // Attack parameters
-    double replayDelay;
-    std::string targetPrefix;
-    bool ignoreTimestamp;
-    int replayCount;
-    ReplayTarget target;
-    int maxCapturedPackets;
+  private:
+    std::string targetPrefix = "/info";
+    double replayDelay = 15.0;        // s held before replay (beyond 10 s freshness)
+    double replayProbability = 0.6;
+    int maxBuffer = 200;
+    double checkInterval = 0.5;
 
-    // Captured packets storage
-    std::deque<CapturedPacket> capturedInterests;
-    std::deque<CapturedPacket> capturedData;
-    std::map<std::string, int> replayCountMap;
+    struct Captured { simtime_t at; DataPacket *pkt; };
+    std::deque<Captured> buffer;
+    std::set<std::string> bufferedNames;
+    cMessage *replayTimer = nullptr;
+    long captured = 0, replayed = 0, skipped = 0;
 
-    // Attack state
-    uint64_t packetsReplayed;
-    uint64_t packetsCaptured;
+    simsignal_t packetReplayedSignal, packetCapturedSignal;
 
-    // Timers
-    cMessage *replayTimer;
-    cMessage *captureTimer;
-
-    // Statistics
-    simsignal_t packetReplayedSignal;
-    simsignal_t packetCapturedSignal;
-
-protected:
+  protected:
     virtual void initialize(int stage) override;
     virtual void handleMessage(cMessage *msg) override;
     virtual void finish() override;
-
-    // Attack lifecycle
     virtual void startAttack() override;
     virtual void stopAttack() override;
-    virtual void executeAttack() override;
+    virtual void executeAttack() override {}
+    virtual cMessage* manipulatePacket(cMessage *msg) override { return msg; }
 
-    // Packet capture
-    void capturePacket(cMessage *packet);
-    bool shouldCapturePacket(cMessage *packet);
-    void storeCapturedPacket(cMessage *packet);
-
-    // Packet replay
-    void replayOldPackets();
-    void replayInterest(const CapturedPacket &captured);
-    void replayData(const CapturedPacket &captured);
-    bool canReplayPacket(const CapturedPacket &captured);
-
-    // Overrides from AttackBase
-    virtual bool shouldAttackPacket(cMessage *msg) override;
-    virtual cMessage* manipulatePacket(cMessage *msg) override;
-    virtual cMessage* generateMaliciousPacket() override;
-
-    // Configuration
-    virtual void parseParameters(const std::string &params) override;
-
-public:
-    ReplayAttack();
+  public:
+    // v1.1: answer an overheard Interest with a stale captured copy, racing
+    // the honest answer. Never consumes the Interest.
+    void answerInterest(InterestPacket *interest);
+    double minStaleAge = 12.0;
+    long answered = 0;
     virtual ~ReplayAttack();
-
-    // Attack-specific getters
-    uint64_t getPacketsReplayed() const { return packetsReplayed; }
-    uint64_t getPacketsCaptured() const { return packetsCaptured; }
+    virtual void onOverheard(cPacket *pkt) override;
 };
-
-Define_Module(ReplayAttack);
 
 } // namespace veremivndn
 
-#endif // __VEREMIVNDN_REPLAYATTACK_H
+#endif

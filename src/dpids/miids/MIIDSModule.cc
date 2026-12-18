@@ -94,6 +94,11 @@ void MIIDSModule::initialize() {
 
 void MIIDSModule::loadDetectors() {
 #ifdef HAVE_LIBTORCH
+    // oneDNN rebuilds its LSTM primitive descriptor for every new batch size,
+    // and the batch here (the neighbors with evidence) changes on every tick.
+    // That setup cost dominated inference; the native LSTM kernel computes the
+    // same function without it.
+    at::globalContext().setUserEnabledMkldnn(false);
     static const char *names[NUM_PLANES] = {"data", "cache", "trust", "forwarding", "phy"};
     for (int p = 0; p < NUM_PLANES; ++p) {
         modelLoaded[p] = false;
@@ -172,26 +177,29 @@ FeatureExtractor *MIIDSModule::getObserver() {
     return observer;
 }
 
-bool MIIDSModule::subjectIsAttacker(const std::string &vid) {
+int MIIDSModule::subjectLabel(const std::string &vid) {
     // Ground truth is consulted ONLY here, after a verdict has already been
-    // produced, so that it can never influence the decision path.
-    auto it = truthCache.find(vid);
-    if (it != truthCache.end()) return it->second == 1;
-
-    int label = -1;
-    cModule *net = getSimulation()->getSystemModule();
-    if (net) {
-        cModule *m = net->findModuleByPath(vid.c_str());
-        if (!m) {
-            for (cModule::SubmoduleIterator sit(net); !sit.end(); ++sit) {
-                if (vid == (*sit)->getFullName()) { m = *sit; break; }
-            }
+    // produced, so that it can never influence the decision path. The same
+    // time-gated rule as the exported dataset applies: an attacker is labelled
+    // malicious only once its attack has started, and a Sybil identity takes
+    // its owner's label. The run-long role is cached for the finish() tallies.
+    FeatureExtractor *obs = getObserver();
+    int label = obs ? obs->subjectLabelAt(vid, simTime()) : -1;
+    if (label >= 0) truthCache[vid] = label;
+    else if (obs) {
+        // An attacker before its start time: remember the role, not the label.
+        auto it = truthCache.find(vid);
+        if (it == truthCache.end()) {
+            int later = obs->subjectLabelAt(vid, SimTime(1e6));
+            if (later >= 0) truthCache[vid] = later;
         }
-        if (m && m->hasPar("hasAttackModule"))
-            label = m->par("hasAttackModule").boolValue() ? 1 : 0;
     }
-    truthCache[vid] = label;
-    return label == 1;
+    return label;
+}
+
+bool MIIDSModule::subjectIsAttacker(const std::string &vid) {
+    auto it = truthCache.find(vid);
+    return it != truthCache.end() && it->second == 1;
 }
 
 #ifdef HAVE_LIBTORCH
@@ -296,6 +304,7 @@ std::vector<DetectorOutput> MIIDSModule::scorePlaneBatch(
     // is a deterministic function of observed traffic, but it is not trained
     // and flags almost nothing, so any run whose detection results are
     // reported must have the TorchScript checkpoints loaded.
+    fallbackScores += N;
     for (int n = 0; n < N; ++n) {
         double mean = 0.0;
         for (double v : feats[n]) mean += v;
@@ -335,7 +344,13 @@ void MIIDSModule::runDetectionTick() {
     std::vector<std::vector<double>> planeFeat[NUM_PLANES];
     eligible.reserve(subjectList.size());
     for (const std::string &vid : subjectList) {
-        if (!obs->hasEvidenceFor(vid)) { ++noEvidenceSubjects; continue; }
+        // RSU neighbors are infrastructure: not scored, as offline.
+        if (vid.rfind("rsu", 0) == 0) continue;
+        if (!obs->hasEvidenceFor(vid)) {
+            ++noEvidenceSubjects;
+            if (!selfIsAttacker && subjectLabel(vid) >= 0) ++defenderNoEvidence;
+            continue;
+        }
         eligible.push_back(vid);
     }
     if (eligible.empty()) return;
@@ -369,9 +384,12 @@ void MIIDSModule::runDetectionTick() {
         if (!decided) ++abstainCount;
 
         // Trust ODE integration
-        double dtSec = (simTime() - st.lastTick).dbl();
-        if (dtSec <= 0) dtSec = tickInterval.dbl();
-        integrateTrust(st, dtSec);
+        // One forward-Euler step of the decision interval per scored tick.
+        // Integrating over the whole gap since the last tick, as before, let a
+        // neighbor first scored at t = 60 s take a 60 s step and collapse to
+        // zero trust at once. While the evidence gate skips a neighbor its
+        // trust is held, not extrapolated.
+        integrateTrust(st, tickInterval.dbl());
         st.lastTick = simTime();
 
         emit(betPSig, st.betPMal);
@@ -381,25 +399,43 @@ void MIIDSModule::runDetectionTick() {
         emit(quarantinedSig, (long)st.quarantined);
 
         // ---- post-hoc bookkeeping (never feeds the decision) -------------
-        bool truth = subjectIsAttacker(vid);
-        bool pred  = (st.verdict == 1);
+        const int lab = subjectLabel(vid);
+        // A monitor hosted by an attacker is not a defender: its verdicts are
+        // left out of every tally, as the offline exporters exclude it.
+        if (lab >= 0 && !selfIsAttacker) {  // unlabeled windows: no bookkeeping
+            bool truth = (lab == 1);
+            bool pred  = (st.verdict == 1);
+            ++defenderTicks;
+            if (!decided) ++defenderAbstentions;
+            defenderConflictSum += st.conflict;
+            if (truth) { st.seenMalicious = true; if (st.quarantined) st.quarantinedWhileMalicious = true; }
+            else       { st.seenBenign = true;    if (st.quarantined) st.quarantinedWhileBenign = true; }
+            if (!truth && pred) flaggedBenign.insert(vid);
 
-        if (truth && firstAttackSeen.find(vid) == firstAttackSeen.end())
-            firstAttackSeen[vid] = simTime();
-        if (truth && pred && firstFlagged.find(vid) == firstFlagged.end()) {
-            firstFlagged[vid] = simTime();
-            auto fa = firstAttackSeen.find(vid);
-            if (fa != firstAttackSeen.end()) {
-                detectionDelaySum += (simTime() - fa->second).dbl();
-                ++detectionDelayCount;
+            if (truth && firstAttackSeen.find(vid) == firstAttackSeen.end())
+                firstAttackSeen[vid] = simTime();
+            if (truth && pred && firstFlagged.find(vid) == firstFlagged.end()) {
+                firstFlagged[vid] = simTime();
+                auto fa = firstAttackSeen.find(vid);
+                if (fa != firstAttackSeen.end()) {
+                    detectionDelaySum += (simTime() - fa->second).dbl();
+                    ++detectionDelayCount;
+                }
             }
-        }
 
-        if (decided) {
+            // Headline counts: every labeled tick, judged by the verdict the
+            // runtime actually holds (an abstention keeps the last committed
+            // verdict). Committed-only counts are kept separately.
             if (truth && pred)       ++tpCount;
             else if (!truth && pred) ++fpCount;
             else if (truth && !pred) ++fnCount;
             else                     ++tnCount;
+            if (decided) {
+                if (truth && pred)       ++tpCommitted;
+                else if (!truth && pred) ++fpCommitted;
+                else if (truth && !pred) ++fnCommitted;
+                else                     ++tnCommitted;
+            }
         }
 
         for (int p = 0; p < NUM_PLANES; ++p) {
@@ -660,7 +696,16 @@ void MIIDSModule::fuseAndDecide(MIIDSState &st) {
         // pipeline. The mean stays near 0.45 for uninformative agreement and
         // approaches 1 only when planes genuinely contradict one another,
         // which is the situation the ceiling is meant to catch.
-        st.conflict = conflictAcc / (double)(NUM_PLANES - 1);
+        (void)conflictAcc;
+        // Logged conflict: mean over all source pairs of the mass the two
+        // planes put on contradictory singletons. Unlike the per-step conflict
+        // of the sequential combination, it does not depend on plane order.
+        double pairSum = 0.0; int pairs = 0;
+        for (int i = 0; i < NUM_PLANES; ++i)
+            for (int j = i + 1; j < NUM_PLANES; ++j, ++pairs)
+                pairSum += st.masses[i].m_mal * st.masses[j].m_ben
+                         + st.masses[i].m_ben * st.masses[j].m_mal;
+        st.conflict = pairs ? pairSum / pairs : 0.0;
 
         // Pignistic transformation
         st.betPMal = acc.m_mal + 0.5 * acc.m_theta;
@@ -670,12 +715,10 @@ void MIIDSModule::fuseAndDecide(MIIDSState &st) {
     // contradict one another, and the fused evidence sits too close to the
     // decision threshold to separate the two hypotheses. In both cases the
     // previous verdict is carried over rather than replaced by a guess.
-    if (st.conflict >= kMax) {
-        EV_DETAIL << "MI-IDS: conflict " << st.conflict
-                  << " exceeds kMax " << kMax << ", abstaining\n";
-        st.abstained = true;
-        return;
-    }
+    // Conflict is logged as an observability output only. With discounted
+    // two-hypothesis masses its attainable range stays well below any useful
+    // ceiling, so a conflict-based abstention would never fire; the reject
+    // option is therefore the decision margin alone.
     if (std::fabs(st.betPMal - fusionThreshold) < decisionMargin) {
         EV_DETAIL << "MI-IDS: BetP " << st.betPMal << " within margin "
                   << decisionMargin << " of threshold, abstaining\n";
@@ -713,6 +756,7 @@ void MIIDSModule::integrateTrust(MIIDSState &st, double dtSec) {
         }
         if (simTime() - st.lowTrustSince >= trustQuarantineWindow) {
             st.quarantined = 1;
+            st.everQuarantined = true;
         }
     } else {
         st.lowTrustSince = SIMTIME_ZERO;
@@ -755,6 +799,13 @@ void MIIDSModule::finish() {
 
     // Evaluation-protocol provenance so that every number in the paper can be
     // traced back to how many decisions it rests on.
+    {
+        // Provenance of the detectors this monitor actually ran: the number of
+        // planes whose TorchScript model loaded (5 = none fell back).
+        int loaded = 0;
+        for (int p = 0; p < NUM_PLANES; ++p) if (modelLoaded[p]) ++loaded;
+        recordScalar("miidsModelsLoaded", (double)loaded);
+    }
     recordScalar("miidsSubjectsScored",   (double)states.size());
     recordScalar("miidsAbstentions",      (double)abstainCount);
     recordScalar("miidsUnobservedTicks",  (double)unobservedTicks);
@@ -777,11 +828,43 @@ void MIIDSModule::finish() {
     long quarantinedBenign = 0, quarantinedMalicious = 0;
     for (auto &kv : states) {
         if (!kv.second.quarantined) continue;
+        if (truthCache.find(kv.first) == truthCache.end()) continue;
         if (subjectIsAttacker(kv.first)) ++quarantinedMalicious;
         else                             ++quarantinedBenign;
     }
+    if (selfIsAttacker) quarantinedBenign = quarantinedMalicious = 0;
     recordScalar("miidsQuarantinedBenign",    (double)quarantinedBenign);
     recordScalar("miidsQuarantinedMalicious", (double)quarantinedMalicious);
+
+    // Denominators for the quarantine and detection rates. The unit is the
+    // (monitor, subject) pair: each monitor keeps its own trust state for every
+    // neighbor it scored, so a rate is "pairs quarantined / pairs scored".
+    long scoredBenign = 0, scoredMalicious = 0, everQB = 0, everQM = 0;
+    // A pair counts as malicious only if it was scored while labeled
+    // malicious (not merely because the subject later attacked), and a
+    // quarantine counts only if it held while the pair carried that label.
+    for (auto &kv : states) {
+        if (kv.second.seenMalicious) ++scoredMalicious;
+        if (kv.second.seenBenign) ++scoredBenign;
+        if (kv.second.quarantinedWhileMalicious) ++everQM;
+        if (kv.second.quarantinedWhileBenign) ++everQB;
+    }
+    if (selfIsAttacker) { scoredBenign = scoredMalicious = everQB = everQM = 0; }
+    recordScalar("miidsFlaggedBenignPairs",       (double)flaggedBenign.size());
+    recordScalar("miidsMonitorIsAttacker",        selfIsAttacker ? 1.0 : 0.0);
+    recordScalar("miidsScoredBenign",             (double)scoredBenign);
+    recordScalar("miidsScoredMalicious",          (double)scoredMalicious);
+    recordScalar("miidsEverQuarantinedBenign",    (double)everQB);
+    recordScalar("miidsEverQuarantinedMalicious", (double)everQM);
+    recordScalar("miidsDefenderTicks",       (double)defenderTicks);
+    recordScalar("miidsDefenderAbstentions", (double)defenderAbstentions);
+    recordScalar("miidsDefenderNoEvidence",  (double)defenderNoEvidence);
+    recordScalar("miidsDefenderConflictSum", defenderConflictSum);
+    recordScalar("miidsFallbackScores",      (double)fallbackScores);
+    recordScalar("miidsCommittedTP", (double)tpCommitted);
+    recordScalar("miidsCommittedFP", (double)fpCommitted);
+    recordScalar("miidsCommittedFN", (double)fnCommitted);
+    recordScalar("miidsCommittedTN", (double)tnCommitted);
 }
 
 } // namespace veremivndn

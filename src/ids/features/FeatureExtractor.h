@@ -8,6 +8,8 @@
 #define __VEREMIVNDN_FEATUREEXTRACTOR_H
 
 #include <omnetpp.h>
+#include <queue>
+#include <functional>
 // #include "inet/common/INETDefs.h"  // Removed INET dependency
 #include "../../ndn/packets/NdnPackets_m.h"
 #include <map>
@@ -54,40 +56,47 @@ extern const int EXE_PLANE_DIMS[EXE_NUM_PLANES];
  * plane window on every access, so each statistic is a genuine sliding-window
  * estimate rather than a run-cumulative one.
  */
+struct RelayOutcome {
+    simtime_t t;
+    double miss;          // 1 = the subject did not relay back Data it owed
+    std::string prefix;   // first name component, for prefix selectivity
+};
+
 struct SubjectObservation {
     // --- arrival streams -------------------------------------------------
-    // Every frame heard from this subject, whatever its type. A jammer keeps
-    // transmitting while its victims' frames are being destroyed, so its share
-    // of the frames an observer still receives rises during a jamming burst.
-    // That share is what makes a jammer attributable at all: the loss itself is
-    // an environmental effect and is identical for every neighbour.
-    std::deque<simtime_t> rxTimes;
+    std::deque<simtime_t> rxTimes;        // every frame heard from the subject
     std::deque<simtime_t> interestTimes;
     std::deque<simtime_t> dataTimes;
     std::deque<simtime_t> nackTimes;
-    std::deque<simtime_t> dropTimes;
 
     // --- data plane ------------------------------------------------------
     std::deque<std::pair<simtime_t, double>> payloadEntropy;   // bits/byte / 8
     std::deque<std::pair<simtime_t, double>> sigFailFlag;      // 1 = bad/absent sig
     std::deque<std::pair<simtime_t, double>> freshnessDev;     // seconds past freshness
     std::deque<std::pair<simtime_t, double>> staleFlag;        // 1 = received stale
-    std::deque<std::pair<simtime_t, double>> nonceCollideFlag; // 1 = (name,nonce) repeat
+    std::deque<std::pair<simtime_t, double>> dupNameFlag;      // 1 = Data name heard 1-30 s earlier
     std::deque<std::pair<simtime_t, std::string>> signerIds;
 
-    // --- cache plane -----------------------------------------------------
-    std::deque<std::pair<simtime_t, double>> csHitFlag;        // 1 = CS hit for its Interest
-    std::deque<std::pair<simtime_t, double>> respTimeHit;      // seconds
-    std::deque<std::pair<simtime_t, double>> respTimeMiss;     // seconds
+    // --- cache plane (originated Interests only) --------------------------
+    std::deque<std::pair<simtime_t, double>> csHitFlag;        // 1 = CS hit at this monitor
+    std::deque<std::pair<simtime_t, double>> novelNameFlag;    // 1 = name new to this monitor
+    std::deque<std::pair<simtime_t, double>> foreignNameFlag;  // 1 = name only one other identity asked for
+    std::deque<simtime_t> originTimes;                         // originated (hop 1) Interests
 
     // --- trust plane -----------------------------------------------------
     std::deque<std::pair<simtime_t, std::string>> requestedNames;
-    std::deque<std::pair<simtime_t, double>> posX;
-    std::deque<std::pair<simtime_t, double>> posY;
+    bool   hasBeaconPos = false;          // position claimed in the latest beacon
+    double bx = 0.0, by = 0.0;
+    simtime_t lastBeaconTime;
+    bool   announcesRelay = false;
 
-    // --- forwarding plane ------------------------------------------------
-    std::deque<std::pair<simtime_t, double>> forwardDelay;     // seconds
-    std::deque<std::pair<simtime_t, double>> satisfiedFlag;    // 1 = Interest satisfied
+    // --- forwarding plane (longer window, see relayWindow) ----------------
+    std::deque<simtime_t> relayTimes;     // Interests this subject relayed (hop >= 2)
+    std::deque<RelayOutcome> relayOutcomes;
+
+    // --- physical plane --------------------------------------------------
+    int lastBeaconSeq = -1;
+    std::deque<std::pair<simtime_t, double>> beaconGap;        // beacons missed before each one received
 
     simtime_t lastSeen;
 };
@@ -258,31 +267,60 @@ private:
     // Observer-local co-request index: name -> senders that asked for it.
     std::deque<std::pair<simtime_t, std::pair<std::string, std::string>>> coRequestLog;
 
-    // Observer-local 802.11p MAC counters (real Veins signals).
-    double phyBusyAccum = 0.0;         // accumulated channel-busy time in window
-    std::deque<std::pair<simtime_t, double>> phyBusyLog;
-    std::deque<simtime_t> phyCollisionLog;
-    std::deque<simtime_t> phyRetryExceededLog;
+    // Names requested at this monitor (originated Interests only), with the
+    // identities that asked, pruned to 4 W. Feeds c_novelname / c_foreignname.
+    struct NameReqInfo { simtime_t last; std::set<std::string> requesters; };
+    std::map<std::string, NameReqInfo> nameRequests;
+
+    // Data names received, for d_dupname (window 30 s, echoes < 1 s ignored).
+    std::map<std::string, simtime_t> seenDataName;
+
+    // Watchdog: a subject that relays an Interest owes the matching Data back.
+    struct RelayObligation {
+        std::string relayer;
+        simtime_t created;
+        simtime_t due = -1;     // < 0 until the upstream Data is heard
+        bool done = false;
+        std::string prefix;
+    };
+    std::map<std::string, std::vector<RelayObligation>> relayObligations;
+    // Time-ordered expiry queues. Pruning used to scan nameRequests,
+    // seenDataName and relayObligations in full on every received frame,
+    // which dominated run time. The queues expire exactly the same entries at
+    // the same moments, so the features are unchanged.
+    std::deque<std::pair<simtime_t, std::string>> nameReqQ, seenDataQ, obligationCreatedQ;
+    std::priority_queue<std::pair<simtime_t, std::string>,
+                        std::vector<std::pair<simtime_t, std::string>>,
+                        std::greater<std::pair<simtime_t, std::string>>> obligationDueQ;
+    void resolveObligations(const std::string &name, simtime_t now);
+    double commRange = 800.0;       // m, read from the network
+    double relayGrace = 0.05;       // s allowed for a relay to re-broadcast Data
+    double relayWindow = 10.0;      // s, forwarding-plane statistics window
+    double interestLifetimeS = 4.0; // s, NDN default Interest lifetime
+    double exportStartTime = 0.0;   // s, no export before the warm-up ends
+
+    // Observer-local reception history (frames decoded), and the EWMA baseline
+    // used for the reception deficit, updated at most every 0.5 s.
     std::deque<simtime_t> phyRxLog;
-    std::deque<simtime_t> phyLossLog;
-    double phyRxBaseline = 0.0;        // EWMA of received frames per window
-    simtime_t phyBusySince = SIMTIME_ZERO - 1;  // <0 = channel currently idle
+    double phyRxBaseline = 0.0;
+    simtime_t lastBaselineUpdate = SIMTIME_ZERO;
 
-    // Nonce/name replay bookkeeping (observer-wide, pruned to window).
-    std::map<std::string, simtime_t> seenNameNonce;
-
-    // Outstanding Interests the observer has overheard, so that it can tell
-    // whether each neighbour's requests are eventually answered. A gray hole
-    // shows up here as a growing unanswered fraction with no NACK.
-    struct PendingRequest { simtime_t at; std::string subject; };
-    std::map<std::string, PendingRequest> outstanding;
-    double interestTimeout = 4.0;   // seconds; NDN default Interest lifetime
+    // Post-hoc label cache: subject -> (role label, attack start).
+    // Post-hoc ground truth per vehicle, resolved while its module exists:
+    // label class, attack start, configured role and attack family.
+    struct SubjectMeta { int role = -1; double start = 0.0; std::string kind, family; };
+    mutable std::map<std::string, SubjectMeta> labelCache;
+    static std::string ownerOf(const std::string &subject);
+    const SubjectMeta *resolveMeta(const std::string &owner) const;
+    std::string pseudonym(const std::string &subject) const;
+    std::string pseudonymSalt;
 
     simsignal_t planeScoreSignals[EXE_NUM_PLANES];
     std::FILE *planeCsv = nullptr;
     long planeCsvRows = 0;
     long beaconOnlyWindows = 0;
     long evidenceWindows = 0;
+    long relayedHeard = 0;      // relayed Interests (hop >= 2) this node heard
 
 protected:
     virtual void initialize(int stage) override;
@@ -429,16 +467,14 @@ public:
     // Beacons are the one transmission every neighbour makes unconditionally,
     // so they are what lets a monitor enumerate its neighbourhood at all.
     void observeBeacon(BeaconPacket *beacon);
-    void observeDrop(const std::string &subject);
     void observeCsOutcome(const std::string &subject, bool hit, double responseSeconds);
-    void observeForwardDelay(const std::string &subject, double seconds);
+    // Kept as no-ops so that existing call sites compile; the quantities they
+    // reported were artifacts (see simulator_fix_spec.md).
+    void observeDrop(const std::string &) {}
+    void observeForwardDelay(const std::string &, double) {}
 
     // Veins MAC signal sink (channel busy / collision / retries).
-    void observePhyBusy(double busySeconds);
-    void observePhyCollision();
-    void observePhyRetryExceeded();
     void observePhyRx();
-    void observePhyLoss();   // frame destroyed on reception (jamming)
 
     // MI-IDS query interface. Returns EXE_PLANE_DIMS[plane] values in [0,1]
     // computed purely from observed traffic. Empty vector if subject unknown.
@@ -446,14 +482,16 @@ public:
     std::vector<std::string> observedSubjects() const;
     bool hasPlaneFeatures() const { return exePlaneFeaturesEnabled; }
     // True when the observer heard NDN traffic (not just beacons) from the
-    // subject inside the current window.
-    bool hasEvidenceFor(const std::string &subject) const {
-        auto it = subjects.find(subject);
-        if (it == subjects.end()) return false;
-        const SubjectObservation &s = it->second;
-        return !s.interestTimes.empty() || !s.dataTimes.empty()
-            || !s.nackTimes.empty();
-    }
+    // subject inside the current window. Prunes first, so a subject last heard
+    // several windows ago does not pass the gate on stale evidence.
+    bool hasEvidenceFor(const std::string &subject);
+
+    // Post-hoc ground truth for export and bookkeeping only; never an input to
+    // getPlaneVector(). 1 = attacker identity (its own or a Sybil identity it
+    // forged) after its attack has started, 0 = benign vehicle or RSU,
+    // -1 = unresolvable, or an attacker before its attack starts.
+    int subjectLabelAt(const std::string &subject, simtime_t t) const;
+    int jamAreaLabel() const;
 };
 
 } // namespace veremivndn

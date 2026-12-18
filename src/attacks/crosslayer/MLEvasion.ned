@@ -12,12 +12,12 @@ simple MLEvasion extends AttackModule
         @class(veremivndn::MLEvasion);
         @display("i=block/cogwheel");
 
-        @signal[adversarialExamples](type=long);
-        @statistic[adversarialExamples](title="Adversarial Examples Generated"; record=vector,count,sum; interpolationmode=none);
-
-        @signal[evasionSuccess](type=long);
-        @statistic[evasionSuccess](title="Successful Evasions"; record=vector,count,sum; interpolationmode=none);
-
-        @signal[featurePerturbation](type=long);
-        @statistic[featurePerturbation](title="Features Perturbated"; record=vector,count,sum; interpolationmode=none);
+        @signal[mlEvasionSurrogate](type=double);
+        @statistic[mlEvasionSurrogate](title="Surrogate detection score"; record=vector,mean,last);
+        @signal[mlEvasionRate](type=double);
+        @statistic[mlEvasionRate](title="Shaped Interest rate"; record=vector,mean,last);
+        @signal[mlEvasionRho](type=double);
+        @statistic[mlEvasionRho](title="Camouflage fraction"; record=vector,mean,last);
+        @signal[mlEvasionCv](type=double);
+        @statistic[mlEvasionCv](title="Inter-arrival CV"; record=vector,mean,last);
 }

@@ -98,6 +98,8 @@ OBJS = \
     $O/src/trident/TridentController.o \
     $O/src/trident/TrustRegistry.o \
     $O/src/vndn/node/RSUController.o \
+    $O/src/vndn/v11/NodeTelemetry.o \
+    $O/src/vndn/v11/V11NedFunctions.o \
     $O/src/vndn/node/VehicleController.o \
     $O/src/ndn/core/NdnControlMessages_m.o \
     $O/src/ndn/packets/NdnPackets_m.o
@@ -139,7 +141,7 @@ LIBS += -Wl,-rpath,$(abspath $(INET4_5_PROJ)/src) -Wl,-rpath,$(abspath $(VEINS_P
 endif
 
 COPTS = $(CFLAGS) $(IMPORT_DEFINES) -DINET_IMPORT -DVEINS_IMPORT -DVEINS_INET_IMPORT $(INCLUDE_PATH) -I$(OMNETPP_INCL_DIR)
-MSGCOPTS = $(INCLUDE_PATH)
+MSGCOPTS = $(filter-out -D%,$(INCLUDE_PATH))
 SMCOPTS =
 
 # we want to recompile everything if COPTS changes,

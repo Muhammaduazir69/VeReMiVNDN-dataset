@@ -3,6 +3,7 @@
 //
 
 #include "FIB.h"
+#include <climits>
 #include "../core/NdnControlMessages_m.h"
 
 namespace veremivndn {
@@ -26,6 +27,7 @@ void FIB::initialize() {
     enableDynamicRouting = par("enableDynamicRouting");
     entryLifetime = par("entryLifetime");
     cleanupInterval = par("cleanupInterval");
+    maxLearned = hasPar("maxLearnedRoutes") ? (int)par("maxLearnedRoutes").intValue() : maxSize;
 
     // Initialize statistics
     currentSize = 0;
@@ -67,16 +69,28 @@ void FIB::initialize() {
         isProducer = parentNode->par("isContentProducer").boolValue();
 
     const int APP_FACE = 0, WIRE_FACE = 1;
-    int face = isProducer ? APP_FACE : WIRE_FACE;
-    addRoute("/safety", face, 1);
-    addRoute("/traffic", face, 1);
-    addRoute("/emergency", face, 1);
-    addRoute("/location", face, 1);
-    addRoute("/info", face, 1);
+    // A producer routes its served prefixes to the app face (Interests heard
+    // off the air go up to the producer app) AND to the wire face (Interests
+    // its own consumer app issues go out on the air). With only the app route,
+    // a producer's own requests had no usable next hop, because the incoming
+    // face is never a next hop, so they were silently discarded.
+    // Relay-role vehicles additionally forward on the wire face an Interest
+    // that arrived on it (ad hoc face semantics, see handleLookupRequest).
+    cModule *hostMod = parentNode;
+    adHocRelay = hostMod->hasPar("isForwarder") && hostMod->par("isForwarder").boolValue()
+                 && parentTypeName.find("RSU") == std::string::npos;
+    static const char *prefixes[] = {"/safety", "/traffic", "/emergency",
+                                     "/location", "/info", "/content"};
     // /content is the namespace the Cache Pollution attacker floods; without a
     // route its Interests are NACKed at the first hop and never reach a Content
     // Store, so the attack cannot affect cache state.
-    addRoute("/content", face, 1);
+    const bool isRsu = parentTypeName.find("RSU") != std::string::npos;
+    const std::string rsuOnly = "," + std::string(par("rsuOnlyPrefixes").stringValue()) + ",";
+    for (const char *pfx : prefixes) {
+        bool rsuOnlyPrefix = rsuOnly.find("," + std::string(pfx) + ",") != std::string::npos;
+        if (isProducer && (isRsu || !rsuOnlyPrefix)) addRoute(pfx, APP_FACE, 0);
+        addRoute(pfx, WIRE_FACE, 1);
+    }
 
     EV_INFO << "FIB routes installed for " << parentNode->getFullName()
             << (isProducer ? " (producer -> app face)" : " (consumer -> wire face)") << endl;
@@ -115,7 +129,12 @@ void FIB::handleLookupRequest(FIBLookupRequest *request) {
         std::vector<int> validCosts;
 
         for (int nextHop : entry->nextHops) {
-            if (nextHop != inFace) {  // Don't send back to incoming face
+            // Never send back to the incoming face, except on the broadcast
+            // wireless face of a relay: that face reaches a different set of
+            // neighbors on every transmission, which is how multi-hop
+            // forwarding works in a vehicular ad hoc network.
+            const bool adHocSameFace = adHocRelay && nextHop == inFace && inFace == 1;
+            if (nextHop != inFace || adHocSameFace) {
                 validNextHops.push_back(nextHop);
                 auto costIt = entry->costs.find(nextHop);
                 int cost = (costIt != entry->costs.end()) ? costIt->second : 1;
@@ -179,6 +198,13 @@ void FIB::finish() {
     recordScalar("totalRemovals", totalRemovals);
     recordScalar("totalLookups", totalLookups);
     recordScalar("totalUpdates", totalUpdates);
+    recordScalar("learnedRoutesFinal", (long)learned.size());
+    recordScalar("routeAdds", routeAdds);
+    recordScalar("routeUpdates", routeUpdates);
+    recordScalar("routeBestChanges", bestChanges);
+    recordScalar("routeExpirations", routeExpirations);
+    recordScalar("routeEvictions", routeEvictions);
+    recordScalar("announcementsProcessed", announcementsProcessed);
 
     EV_INFO << "FIB statistics: "
             << "size=" << currentSize
@@ -370,7 +396,11 @@ bool FIB::isPrefix(const std::string &prefix, const std::string &name) const {
         return false;
     }
 
-    return name.compare(0, prefix.length(), prefix) == 0;
+    if (name.compare(0, prefix.length(), prefix) != 0) return false;
+    // NDN names match component-wise: "/info" is a prefix of "/info/item/1"
+    // but not of "/infoX/...".
+    return name.length() == prefix.length() || prefix == "/" ||
+           name[prefix.length()] == '/' || prefix.back() == '/';
 }
 
 std::string FIB::getLongestMatchingPrefix(const std::string &name) const {
@@ -390,7 +420,147 @@ std::string FIB::getLongestMatchingPrefix(const std::string &name) const {
     return bestPrefix;
 }
 
+// ---------------------------------------------------------------------------
+// VeReMiVNDN v1.1: announcement-learned routes
+// ---------------------------------------------------------------------------
+void FIB::recomputeBest(LearnedRoute &r) {
+    std::string best;
+    int bestCost = INT_MAX;
+    for (const auto &kv : r.hops) {
+        if (kv.second.cost < bestCost) { bestCost = kv.second.cost; best = kv.first; }
+    }
+    if (best != r.best) {
+        if (!r.best.empty()) ++bestChanges;
+        r.best = best;
+    }
+}
+
+void FIB::evictLearned() {
+    // Evict the route whose freshest hop expires soonest. A legitimate route
+    // refreshed every second with a short lifetime is therefore displaced by
+    // forged routes that claim a long lifetime.
+    auto victim = learned.end();
+    simtime_t soonest = SIMTIME_MAX;
+    for (auto it = learned.begin(); it != learned.end(); ++it) {
+        simtime_t latest = SIMTIME_ZERO;
+        for (const auto &h : it->second.hops) latest = std::max(latest, h.second.expiry);
+        if (latest < soonest) { soonest = latest; victim = it; }
+    }
+    if (victim != learned.end()) {
+        learned.erase(victim);
+        ++routeEvictions;
+        emit(fibRouteRemoveEventSignal, 1L);
+    }
+}
+
+FIB::LearnResult FIB::learnRoute(const std::string &prefix, const std::string &neighbor,
+                                 int cost, const std::string &origin, int seq,
+                                 double lifetime) {
+    Enter_Method_Silent();
+    if (prefix.empty() || neighbor.empty() || lifetime <= 0) return LR_IGNORED;
+    ++announcementsProcessed;
+    const simtime_t now = simTime();
+    auto it = learned.find(prefix);
+    LearnResult res;
+    if (it == learned.end()) {
+        if ((int)learned.size() >= maxLearned) evictLearned();
+        LearnedRoute r;
+        r.installed = now;
+        it = learned.emplace(prefix, r).first;
+        ++routeAdds;
+        emit(fibRouteAddEventSignal, 1L);
+        res = LR_NEW;
+    } else {
+        res = LR_REFRESHED;
+    }
+    LearnedRoute &r = it->second;
+    auto hit = r.hops.find(neighbor);
+    if (hit == r.hops.end()) {
+        LearnedHop h;
+        h.cost = cost; h.expiry = now + lifetime; h.origin = origin; h.seq = seq;
+        r.hops[neighbor] = h;
+        if (res != LR_NEW) { res = LR_UPDATED; ++routeUpdates; }
+    } else {
+        if (hit->second.cost != cost || hit->second.origin != origin) {
+            if (res != LR_NEW) { res = LR_UPDATED; ++routeUpdates; }
+        }
+        hit->second.cost = cost;
+        hit->second.expiry = now + lifetime;
+        hit->second.origin = origin;
+        hit->second.seq = seq;
+    }
+    recomputeBest(r);
+    totalUpdates++;
+    emit(fibUpdateSignal, 1L);
+    emit(fibSizeSignal, currentSize + (int)learned.size());
+    return res;
+}
+
+std::string FIB::bestNextHop(const std::string &name, const std::string &exclude,
+                             int *costOut) {
+    Enter_Method_Silent();
+    if (learned.empty()) return "";
+    const simtime_t now = simTime();
+    std::string probe = name;
+    while (!probe.empty()) {
+        auto it = learned.find(probe);
+        if (it != learned.end()) {
+            std::string best;
+            int bestCost = INT_MAX;
+            for (const auto &kv : it->second.hops) {
+                if (kv.second.expiry <= now) continue;
+                if (kv.first == exclude) continue;
+                if (kv.second.cost < bestCost) { bestCost = kv.second.cost; best = kv.first; }
+            }
+            if (!best.empty()) {
+                if (costOut) *costOut = bestCost;
+                return best;
+            }
+        }
+        size_t pos = probe.find_last_of('/');
+        if (pos == std::string::npos || pos == 0) break;
+        probe.erase(pos);
+    }
+    return "";
+}
+
+void FIB::expireLearned() {
+    const simtime_t now = simTime();
+    for (auto it = learned.begin(); it != learned.end(); ) {
+        LearnedRoute &r = it->second;
+        for (auto h = r.hops.begin(); h != r.hops.end(); )
+            if (h->second.expiry <= now) h = r.hops.erase(h); else ++h;
+        if (r.hops.empty()) {
+            it = learned.erase(it);
+            ++routeExpirations;
+            emit(fibRouteRemoveEventSignal, 1L);
+        } else {
+            recomputeBest(r);
+            ++it;
+        }
+    }
+}
+
+double FIB::meanLearnedCost() const {
+    if (learned.empty()) return 0.0;
+    double sum = 0.0; int n = 0;
+    for (const auto &kv : learned) {
+        int best = INT_MAX;
+        for (const auto &h : kv.second.hops) best = std::min(best, h.second.cost);
+        if (best != INT_MAX) { sum += best; ++n; }
+    }
+    return n ? sum / n : 0.0;
+}
+
+simtime_t FIB::meanLearnedAge() const {
+    if (learned.empty()) return SIMTIME_ZERO;
+    simtime_t sum = SIMTIME_ZERO;
+    for (const auto &kv : learned) sum += simTime() - kv.second.installed;
+    return sum / (double)learned.size();
+}
+
 void FIB::cleanupStaleEntries() {
+    expireLearned();
     if (entryLifetime <= 0) {
         return;  // No lifetime limit
     }

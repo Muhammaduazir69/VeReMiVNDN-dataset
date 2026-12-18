@@ -57,6 +57,7 @@ struct JammerState {
     double range = 250.0;      // metres
     double powerDbm = 28.0;
     bool   active = false;
+    double maxLoss = 0.85;     // loss probability at the jammer, from the attack intensity I
 };
 
 class JammingMedium {
@@ -93,7 +94,7 @@ class JammingMedium {
             // Normalised proximity, 1 at the jammer and 0 at the edge.
             double prox = 1.0 - (d / std::max(1.0, j.range));
             double gain = std::min(1.0, std::max(0.0, (j.powerDbm - 10.0) / 25.0));
-            double p = maxLoss * gain * prox * prox;
+            double p = j.maxLoss * gain * prox * prox;
             keep *= (1.0 - std::min(1.0, std::max(0.0, p)));
         }
         return 1.0 - keep;
@@ -117,7 +118,6 @@ class JammingMedium {
   private:
     JammingMedium() = default;
     std::map<std::string, JammerState> jammers;
-    static constexpr double maxLoss = 0.85;
 };
 
 } // namespace veremivndn

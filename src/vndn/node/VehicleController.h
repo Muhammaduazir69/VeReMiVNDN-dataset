@@ -13,6 +13,10 @@
 #include <string>
 #include <map>
 #include <set>
+#include <deque>
+#include "DataOnAir.h"
+#include "../v11/V11Common.h"
+#include "../v11/NodeTelemetry.h"
 
 // VEINS includes for advanced mobility functions
 #include "veins/modules/mobility/traci/TraCIMobility.h"
@@ -44,10 +48,54 @@ protected:
 
     // ---- VeReMiVNDN-EXE content model / forwarding role ----
     bool   isForwarder = false;
+    int    beaconSeq = 0;
+    long   framesLostToJamming = 0;
+    double producerDelay = 0.0;
+    std::string rawSender;      // non-empty while injectRaw() is transmitting
+
+    // ---- VeReMiVNDN v1.1 (all off by default) -----------------------------
+    bool   v11ControlPlane = false;     // prefix announcements + designated next hop
+    bool   v11Channel = false;          // distance and load dependent reception
+    bool   answerUnknownNames = true;   // producer answers names that do not exist
+    bool   v11Telemetry = false;        // write the node view
+    double advInterval = 2.0, advLifetime = 5.0;
+    int    advTtl = 2;
+    int    advSeq = 0;
+    cMessage *advTimer = nullptr;
+    cMessage *teleTimer = nullptr;
+    NodeTelemetry tele;
+    FILE  *nodeViewFile = nullptr;
+    std::string nodeManifestPath;
+    class FIB *v11Fib = nullptr;
+    std::map<std::string, simtime_t> advSeen;       // origin#seq -> first heard
+    std::deque<std::pair<simtime_t, std::string>> advSeenQ;
+    std::map<std::string, simtime_t> relayRxTime;   // name#nonce -> reception time
+    double v11PrevSpeed = 0.0; simtime_t v11PrevSpeedT = -1;
+    long   annOriginated = 0, annReadvertised = 0, annHeard = 0;
+    long   designatedSent = 0, broadcastSent = 0, designatedRelayed = 0;
+    long   framesLostChannel = 0;
+    long framesInRangeLowLoad = 0, framesLostLowLoad = 0;   // v1.1, Lemma 2 check
+    long   teleRows = 0;
+    void v11Init();
+    void v11Finish();
+    void v11SendAnnouncement();
+    void v11HandleAnnouncement(PrefixAnnouncement *a);
+    void v11WriteRow();
+    int  v11AttackersInRange(std::string &types);
+    NodeTelemetry::TxKind v11TxKind(cPacket *pkt);
     int    catalogSize = 200;
     double catalogZipfAlpha = 0.9;
     double uniqueNameFraction = 0.25;
     int    maxRelayHops = 3;
+    bool   validDataRequiresRsuSigner = true;
+    long   poisonedDeliveries = 0;
+    long   staleDeliveries = 0;
+    long   safetyIssued = 0, safetySatisfied = 0;
+    long   issuedInCell = 0, satisfiedInCell = 0, issuedOutCell = 0, satisfiedOutCell = 0;
+    // How each satisfied /safety request was answered, and how long it took,
+    // so that forwarding-plane attacks can be judged by what consumers feel.
+    long   safetyViaProducer = 0, safetyViaCache = 0, safetyViaRelay = 0;
+    double safetyLatencySum = 0;
     std::vector<double> zipfCdf;      // cached popularity CDF over the catalogue
     void   buildZipfCdf();
     int    drawCatalogItem();
@@ -57,6 +105,22 @@ protected:
     // the fan-out compounds into a broadcast storm within a few simulated
     // seconds. Standard NDN suppresses on the (name, nonce) pair.
     std::map<std::string, simtime_t> relaySeen;
+    std::deque<std::pair<simtime_t, std::string>> relaySeenQ;  // expiry order for relaySeen
+    // Content Store answers to overheard Interests (NFD: CS lookup first).
+    // A holder of a fresh copy answers after a short suppression timer and
+    // cancels if the Data is heard from someone else first.
+    struct CacheAnswer { cMessage *timer; InterestPacket *pkt; };
+    std::map<std::string, CacheAnswer> pendingCacheAnswers;    // keyed by name
+    long cacheAnswersSent = 0, cacheAnswersSuppressed = 0;
+    double cacheAnswerDeferMax = 0.002;
+    cModule *localCs = nullptr;
+    DataOnAir dataOnAir;          // last time Data for a name was heard or sent
+    simtime_t metricsStart;
+    long replayedDeliveries = 0;  // satisfied by a replayed copy (ground truth, evaluation only)
+    simtime_t createdAt;          // insertion by TraCI, for the concurrency estimate
+    void scheduleCacheAnswer(InterestPacket *oi);
+    void fireCacheAnswer(cMessage *timer);
+    void suppressCacheAnswer(const std::string &name);
     long   relaySuppressed = 0;
 
     // Deferred rebroadcast with overhear-and-cancel. Flooding an Interest to
@@ -125,12 +189,16 @@ protected:
     bool   nodeIsAttacker;           // this node carries an attack module
     double attackWinStart;           // s; adversary injects only within [start,end]
     double attackWinEnd;
+    double onOffPeriod = 0.0;        // s; 0 = continuous attack
+    double onOffDuty = 1.0;          // active share of each period
     long   producerAnswers = 0;      // diagnostic: producer-app Data replies built
+    long   poisonedFromCache = 0;    // invalid deliveries that came from a cache
 
     // Consumer-side Interest-satisfaction accounting (honest ISR):
     // an Interest counts as satisfied only when a VALID Data (signed, trusted,
     // from a non-quarantined sender) for its name arrives within its lifetime.
-    struct PendingInterest { simtime_t issued; simtime_t expiry; };
+    // counted: issued after metricsStart, so it enters the consumer metrics
+    struct PendingInterest { simtime_t issued; simtime_t expiry; bool counted = true; bool inCell = false; };
     std::map<std::string, PendingInterest> pendingInterests;
     std::set<std::string> validCache;  // names this node holds a valid copy of (V2V caching)
     long interestsIssued;            // total Interests this consumer launched
@@ -256,6 +324,10 @@ protected:
     simsignal_t neighborDiscoveredSignal;
 
 public:
+    // Raw transmission on the medium with an optional forged sender identity.
+    void injectRaw(cPacket *pkt, const std::string &spoofedSender = "");
+    const std::string &nodeName() const { return myNodeName; }
+    bool isRelayRole() const { return isForwarder; }
     VehicleController();
     virtual ~VehicleController();
 
@@ -263,6 +335,7 @@ public:
     TraCIMobility* getMobility() { return mobility; }
     const Coord& getCurrentPosition() const { return currentPosition; }
     double getCurrentSpeed() const { return currentSpeed; }
+    double getCurrentHeading() const { return currentHeading; }
     const std::map<std::string, NeighborInfo>& getNeighbors() const { return neighbors; }
 
     // TrustNet: read by TrustNetCollector to build the per-vehicle feature set.

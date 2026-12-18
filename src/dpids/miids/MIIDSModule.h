@@ -19,6 +19,7 @@
 #include <omnetpp.h>
 #include <array>
 #include <map>
+#include <set>
 #include <deque>
 #include <memory>
 #include <string>
@@ -54,10 +55,15 @@ struct MIIDSState {
     std::array<DetectorOutput, NUM_PLANES> outputs{};
     std::array<MassFunction, NUM_PLANES>   masses{};
     MassFunction fused;
-    double conflict     = 0.0;     // K in Eq. 8
+    double conflict     = 0.0;     // mean pairwise conflict kbar (abstention criterion)
     double betPMal      = 0.0;     // BetP(M)
     double trust        = 1.0;     // T_n(t)
     int    quarantined  = 0;       // 1 if currently quarantined
+    bool   everQuarantined = false; // quarantined at any point in the run
+    // Post-hoc, defender monitors only: scored while labeled benign/malicious,
+    // and quarantined while so labeled. These are the rate denominators.
+    bool   seenBenign = false, seenMalicious = false;
+    bool   quarantinedWhileBenign = false, quarantinedWhileMalicious = false;
     int    verdict      = 0;       // 0 = benign, 1 = malicious
     bool   abstained    = false;   // reject option fired on the last tick
     simtime_t lastTick;
@@ -90,6 +96,8 @@ class MIIDSModule : public cSimpleModule
 
     // Post-hoc ground truth for the confusion matrix only.
     bool subjectIsAttacker(const std::string &vid);
+    int  subjectLabel(const std::string &vid);
+    std::set<std::string> flaggedBenign;   // benign neighbors flagged at least once
 
     // Convert calibrated probability + reliability into a Dempster-Shafer
     // belief mass m_k({M}, {B}, Theta) per Eq. 6 of the manuscript.
@@ -205,6 +213,12 @@ class MIIDSModule : public cSimpleModule
     long abstainCount = 0;                      // decisions withheld (K >= kMax)
     long unobservedTicks = 0;                   // ticks with no neighbour seen
     long noEvidenceSubjects = 0;                // beacon-only subjects skipped
+    // Defender-side tallies over labeled subjects (monitors on attackers and
+    // unlabeled windows excluded), so that rates have honest denominators.
+    long defenderTicks = 0, defenderAbstentions = 0, defenderNoEvidence = 0;
+    double defenderConflictSum = 0.0;           // Dempster conflict K, summed
+    long fallbackScores = 0;                    // plane scores from the untrained fallback
+    long tpCommitted = 0, fpCommitted = 0, fnCommitted = 0, tnCommitted = 0;  // decided ticks only
 
     // Detection-latency bookkeeping: simulation time between a subject's
     // attack becoming active and MI-IDS first flagging it.

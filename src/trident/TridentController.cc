@@ -1,14 +1,22 @@
 //
-// TRIDENT-VNDN - Closed-loop trust controller (implementation)
+// TRIDENT-VNDN - Closed-loop trust controller at the RSU edge
+//
+// Once per control tick the controller reads, for every vehicle, the belief of
+// malice b_n (Beta-reputation evidence reported by the vehicles' sampled
+// verification, plus the false alarms of an imperfect upstream detector when
+// that model is switched on), integrates the trust ODE
+//     dT_n/dt = -alpha b_n + beta (1 - T_n)
+// by forward Euler, and runs a hysteresis quarantine (enter after T_n < tau_T
+// with b_n >= tau_evidence has held for W_quar, leave once T_n >= tau_reinstate). The trust value and the
+// quarantine set are published to the shared table that every receiver's gate
+// reads (prongs 1 and 3); a new quarantine also triggers a purge of Content Store
+// entries received from that sender (prong 2). In defenseMode "block" the same
+// evidence drives a detect-and-block baseline: permanent isolation as soon as
+// b_n >= blockThreshold, with no trust dynamics and no reinstatement.
 //
 #include "TridentController.h"
 #include "TrustRegistry.h"
-#include "../dpids/features/ForwardingPlaneFeatureExtractor.h"
-#include "../dpids/detectors/BehaviouralDetector.h"
-#include "../dpids/detectors/ForwardingPlaneDetector.h"
-#include "../dpids/fusion/DSFusionEngine.h"
-#include "../dpids/strategy/AdaptiveForwardingStrategy.h"
-#include "../attacks/AttackBase.h"
+#include "../ndn/tables/CS.h"
 #include <algorithm>
 
 namespace veremivndn {
@@ -28,210 +36,134 @@ void TridentController::initialize(int stage)
         beta              = par("beta");
         tauQuarantine     = par("tauQuarantine");
         tauReinstate      = par("tauReinstate");
+        tauEvidence       = par("tauEvidence");
         windowQuarantine  = par("windowQuarantine");
         enableMitigation  = par("enableMitigation");
-
         trustMinSig           = registerSignal("trustMin");
         activeQuarantinesSig  = registerSignal("activeQuarantines");
         collateralIsolatedSig = registerSignal("collateralIsolated");
-
         WATCH(currentQuarantined);
         WATCH(minTrustThisCycle);
-        WATCH(collateralIsolated);
     }
     else if (stage == 2) {
-        cModule *parent = getParentModule();
-        featureExtractor   = dynamic_cast<ForwardingPlaneFeatureExtractor*>(parent->getSubmodule("fpFeatureExtractor"));
-        behaviouralDetector= dynamic_cast<BehaviouralDetector*>(parent->getSubmodule("behaviouralDetector"));
-        forwardingDetector = dynamic_cast<ForwardingPlaneDetector*>(parent->getSubmodule("forwardingDetector"));
-        fusionEngine       = dynamic_cast<DSFusionEngine*>(parent->getSubmodule("fusionEngine"));
-        strategy           = dynamic_cast<AdaptiveForwardingStrategy*>(parent->getSubmodule("adaptiveStrategy"));
-        registry           = TrustRegistry::get(this);
-
-        if (!fusionEngine)
-            EV_WARN << "TridentController: DSFusionEngine not found (need hasDPIDSModule=true)" << endl;
-        if (!registry)
-            EV_WARN << "TridentController: TrustRegistry not found in network!" << endl;
-
+        registry = TrustRegistry::get(this);
+        if (!registry) throw cRuntimeError("TridentController: no trustRegistry in network");
         controlTimer = new cMessage("tridentControl");
         scheduleAt(simTime() + controlInterval, controlTimer);
-
-        EV_INFO << "TridentController online: alpha=" << alpha << " beta=" << beta
-                << " tauQ=" << tauQuarantine << " tauR=" << tauReinstate
-                << " Wq=" << windowQuarantine << " mitigation=" << enableMitigation << endl;
     }
 }
 
 void TridentController::handleMessage(cMessage *msg)
 {
     if (msg == controlTimer) {
-        controlStep();
+        if (enableMitigation && registry->usesTrust()) controlStep();
         scheduleAt(simTime() + controlInterval, controlTimer);
     } else {
         delete msg;
     }
 }
 
-void TridentController::collectGroundTruth()
+void TridentController::purgeCaches(const std::string &vid)
 {
-    knownAttackers.clear();
+    // Prong 2 (cleanse): every vehicle drops cached Data it received from the
+    // newly quarantined sender, so a poisoned copy cannot be re-served.
+    long purged = 0;
     cModule *network = getSystemModule();
     for (cModule::SubmoduleIterator it(network); !it.end(); ++it) {
         cModule *mod = *it;
         if (std::string(mod->getName()) != "vehicle") continue;
-        cModule *attackMod = mod->getSubmodule("attackModule");
-        if (attackMod) {
-            AttackBase *attack = dynamic_cast<AttackBase*>(attackMod);
-            if (attack && attack->isAttackActive()) {
-                std::string name = mod->getFullName();
-                knownAttackers.insert(name);
-                everAttacked.insert(name);
-            }
-        }
+        cModule *ndn = mod->getSubmodule("ndnNode");
+        if (!ndn) continue;
+        if (CS *cs = dynamic_cast<CS *>(ndn->getSubmodule("cs")))
+            purged += cs->purgeFromSender(vid);
     }
-}
-
-double TridentController::readBelief(const std::string &vid, cModule * /*vehMod*/)
-{
-    // Detector-agnostic: TRIDENT consumes whatever malicious-belief stream is
-    // available. Here the primary evidence is the observed content-integrity
-    // anomaly rate (fraction of poisoned replies attributed to vid), fused with
-    // the DP-IDS behavioural/forwarding detector scores when present.
-    // The primary, ground-truthed evidence is the observed content-integrity
-    // anomaly rate per sender (fraction of invalid Data attributed to vid),
-    // which is zero for honest consumers (they never serve Data) and ~1 for an
-    // active poisoner. The DP-IDS behavioural/forwarding detectors are consulted
-    // ONLY as a weak secondary signal once vid has actually served content, so
-    // an uncalibrated detector cannot quarantine a benign node that has emitted
-    // no Data at all (which previously caused ~94% collateral isolation).
-    double obs = registry ? registry->observedBelief(vid) : 0.0;
-    if (obs <= 0.0)
-        return 0.0;   // no observed malicious content from vid -> fully trusted
-    double s1 = behaviouralDetector ? behaviouralDetector->getScore(vid) : 0.0;
-    double s2 = forwardingDetector  ? forwardingDetector->getScore(vid)  : 0.0;
-    double det = 0.0;
-    if (fusionEngine) det = fusionEngine->fuse(vid, s1, s2).beliefMal;
-    else det = std::max(s1, s2);
-    return std::max(obs, det);
+    registry->countPurged(purged);
 }
 
 void TridentController::controlStep()
 {
-    collectGroundTruth();
+    const bool blockMode = (registry->mode() == DefenseMode::BLOCK);
+    const double dt = controlInterval.dbl();
+    minTrustThisCycle = 1.0;
+    currentQuarantined = 0;
+    int collateralNow = 0;
 
-    // Build vehicle module cache (indices are non-contiguous under SUMO churn).
-    std::map<std::string, cModule*> vehicleCache;
     cModule *network = getSystemModule();
     for (cModule::SubmoduleIterator it(network); !it.end(); ++it) {
         cModule *mod = *it;
         if (std::string(mod->getName()) != "vehicle") continue;
-        vehicleCache[mod->getFullName()] = mod;
-    }
-
-    const double dt = controlInterval.dbl();
-    minTrustThisCycle = 1.0;
-    currentQuarantined = 0;
-    collateralIsolated = 0;
-
-    for (const auto &pair : vehicleCache) {
-        const std::string &vid = pair.first;
-        cModule *vehMod = pair.second;
-
-        TrustState &st = states[vid];   // default trust 1.0 on first sight
-        st.belief = readBelief(vid, vehMod);
-
-        // ---- Forward-Euler trust ODE: dT = (-alpha*Bel + beta*(1-T)) dt ----
-        double dT = (-alpha * st.belief + beta * (1.0 - st.trust)) * dt;
-        st.trust += dT;
-        if (st.trust < 0.0) st.trust = 0.0;
-        if (st.trust > 1.0) st.trust = 1.0;
-
-        // ---- Hysteresis quarantine state machine (reversible) ----
-        if (st.trust < tauQuarantine) {
-            if (st.lowTrustSince < SimTime::ZERO) st.lowTrustSince = simTime();
-        } else {
-            st.lowTrustSince = -1;   // trust recovered above the floor, reset dwell
+        std::string vid = mod->getFullName();
+        bool isAtt = mod->hasPar("hasAttackModule") && mod->par("hasAttackModule").boolValue();
+        if (isAtt) {
+            attackers.insert(vid);
+            std::string at = mod->hasPar("attackType") ? mod->par("attackType").stdstringValue() : "";
+            if (at == "ContentPoisoning" || at == "ProducerImpersonation" || at == "SignatureForgery")
+                integrityAttackers.insert(vid);
         }
 
-        if (!st.quarantined) {
-            bool dwellMet = (st.lowTrustSince >= SimTime::ZERO) &&
-                            (simTime() - st.lowTrustSince >= windowQuarantine);
-            if (dwellMet) {
-                st.quarantined = true;
-                st.everQuarantined = true;
+        TrustState &st = states[vid];
+        st.belief = std::max(registry->observedBelief(vid), registry->noiseBelief(vid, !isAtt));
+
+        if (blockMode) {
+            if (!st.quarantined && st.belief >= registry->blockThreshold()) {
+                st.quarantined = st.everQuarantined = true;
                 st.quarantineCount++;
                 if (st.firstQuarantineAt < SimTime::ZERO) st.firstQuarantineAt = simTime();
-                if (registry) registry->setQuarantined(vid, true);
-                if (vehMod) applyMitigation(vehMod, vid, st);
+                st.lowTrustSince = simTime();          // reused as "blocked since"
+                registry->setQuarantined(vid, true);
+            }
+            else if (st.quarantined && registry->blockExpiry() > 0.0 &&
+                     (simTime() - st.lowTrustSince).dbl() >= registry->blockExpiry()) {
+                // Detect-and-block with expiry: release after a fixed time; the
+                // node is blocked again at once if its belief is still high.
+                st.quarantined = false;
+                st.reinstateCount++;
+                registry->setQuarantined(vid, false);
             }
         }
         else {
-            // Already quarantined: leave only when trust climbs past the upper edge.
-            if (st.trust >= tauReinstate) {
+            // Forward-Euler step of the trust ODE, clipped to [0,1].
+            st.trust += (-alpha * st.belief + beta * (1.0 - st.trust)) * dt;
+            st.trust = std::min(1.0, std::max(0.0, st.trust));
+            // The dwell clock runs only while trust is low AND the evidence is
+            // still present; a false alarm that has ended stops the clock even
+            // though trust needs (1/beta) ln((1-T)/(1-tau_T)) s to climb back.
+            if (st.trust < tauQuarantine && st.belief >= tauEvidence) {
+                if (st.lowTrustSince < SimTime::ZERO) st.lowTrustSince = simTime();
+            } else {
+                st.lowTrustSince = -1;
+            }
+            if (!st.quarantined && registry->prongQuarantine()) {
+                if (st.lowTrustSince >= SimTime::ZERO &&
+                    simTime() - st.lowTrustSince >= windowQuarantine) {
+                    st.quarantined = st.everQuarantined = true;
+                    st.quarantineCount++;
+                    if (st.firstQuarantineAt < SimTime::ZERO) st.firstQuarantineAt = simTime();
+                    registry->setQuarantined(vid, true);
+                    if (registry->prongCache()) purgeCaches(vid);
+                }
+            }
+            else if (st.quarantined && st.trust >= tauReinstate) {
                 st.quarantined = false;
                 st.reinstateCount++;
                 st.lowTrustSince = -1;
-                if (registry) registry->setQuarantined(vid, false);
-                if (vehMod) restoreMitigation(vehMod, vid);
-            } else if (vehMod) {
-                applyMitigation(vehMod, vid, st);   // keep graduated prongs fresh
+                registry->setQuarantined(vid, false);
             }
+            registry->setTrust(vid, st.trust);
         }
 
-        // Publish continuous trust to the data-plane blackboard every tick.
-        if (registry) registry->setTrust(vid, st.trust);
-
+        if (!isAtt && st.trust < tauReinstate) st.lowTrustSeconds += dt;
         if (st.quarantined) {
+            st.quarantinedSeconds += dt;
             currentQuarantined++;
-            if (everAttacked.find(vid) == everAttacked.end())
-                collateralIsolated++;   // benign node currently isolated => collateral
+            if (!isAtt) collateralNow++;
         }
-        if (st.trust < minTrustThisCycle) minTrustThisCycle = st.trust;
-
-        if (vehMod) updateVehicleVisual(vehMod, vid, st);
+        minTrustThisCycle = std::min(minTrustThisCycle, st.trust);
     }
-
+    registry->countListBroadcast(registry->numQuarantined());
     emit(trustMinSig, minTrustThisCycle);
     emit(activeQuarantinesSig, (long)currentQuarantined);
-    emit(collateralIsolatedSig, (long)collateralIsolated);
-}
-
-void TridentController::applyMitigation(cModule *vehMod, const std::string &vid,
-                                        const TrustState &st)
-{
-    if (!enableMitigation || !strategy) return;
-    // Graduated, reversible: lower trust => stronger CS/PIT/FIB penalties.
-    strategy->applyTrustMitigation(vehMod, vid, st.trust);
-}
-
-void TridentController::restoreMitigation(cModule *vehMod, const std::string &vid)
-{
-    if (!strategy) return;
-    strategy->restorePenalization(vehMod, vid);
-}
-
-void TridentController::updateVehicleVisual(cModule *vehMod, const std::string &vid,
-                                            const TrustState &st)
-{
-    auto &ds = vehMod->getDisplayString();
-    bool attacker = (everAttacked.find(vid) != everAttacked.end());
-    if (st.quarantined) {
-        ds.setTagArg("i", 1, attacker ? "red" : "orange");
-        ds.setTagArg("t", 0, attacker ? "QUARANTINED" : "ISO(FP)");
-        ds.setTagArg("t", 2, attacker ? "red" : "orange");
-    } else if (st.trust < tauReinstate) {
-        ds.setTagArg("i", 1, "#cccc00");   // amber: under suspicion / recovering
-        ds.setTagArg("t", 0, "");
-    } else {
-        ds.setTagArg("i", 1, "green");
-        ds.setTagArg("t", 0, "");
-    }
-    char tt[200];
-    snprintf(tt, sizeof(tt), "%s\nT=%.3f Bel=%.3f\n%s%s",
-             vid.c_str(), st.trust, st.belief,
-             st.quarantined ? "QUARANTINED" : "active",
-             attacker ? " [attacker]" : "");
-    ds.setTagArg("tt", 0, tt);
+    emit(collateralIsolatedSig, (long)collateralNow);
 }
 
 void TridentController::refreshDisplay() const
@@ -241,48 +173,48 @@ void TridentController::refreshDisplay() const
     char label[96];
     snprintf(label, sizeof(label), "TRIDENT Q:%d minT:%.2f", currentQuarantined, minTrustThisCycle);
     rsu->getDisplayString().setTagArg("t", 0, label);
-    rsu->getDisplayString().setTagArg("t", 2, currentQuarantined > 0 ? "#cc6600" : "#006600");
 }
 
 void TridentController::finish()
 {
-    long totalQ = 0, totalR = 0, attackersQ = 0, benignQ = 0;
-    int attackers = 0, benign = 0;
-    double sumAttackerTrust = 0, sumBenignTrust = 0;
-    simtime_t sumIsoLatency = 0; int isoLatencySamples = 0;
-
+    long totalQ = 0, totalR = 0, attQ = 0, intQ = 0, benQ = 0;
+    int nAtt = 0, nBen = 0;
+    double benIsoSec = 0, benLowSec = 0, sumIsoLat = 0; int nIsoLat = 0; long otherInsQ = 0;
     for (const auto &kv : states) {
         const std::string &vid = kv.first;
         const TrustState &st = kv.second;
-        bool attacker = (everAttacked.find(vid) != everAttacked.end());
+        bool att = attackers.count(vid) > 0;
         totalQ += st.quarantineCount;
         totalR += st.reinstateCount;
-        if (attacker) {
-            attackers++;
-            sumAttackerTrust += st.trust;
+        if (att) {
+            nAtt++;
             if (st.everQuarantined) {
-                attackersQ++;
-                if (st.firstQuarantineAt >= SimTime::ZERO)
-                    { sumIsoLatency += st.firstQuarantineAt; isoLatencySamples++; }
+                attQ++;
+                if (integrityAttackers.count(vid)) intQ++; else otherInsQ++;
+                sumIsoLat += st.firstQuarantineAt.dbl(); nIsoLat++;
             }
         } else {
-            benign++;
-            sumBenignTrust += st.trust;
-            if (st.everQuarantined) benignQ++;
+            nBen++;
+            if (st.everQuarantined) benQ++;
+            benIsoSec += st.quarantinedSeconds;
+            benLowSec += st.lowTrustSeconds;
         }
     }
-
     recordScalar("totalQuarantineEvents", totalQ);
     recordScalar("totalReinstateEvents",  totalR);
-    recordScalar("attackersMonitored",    attackers);
-    recordScalar("benignMonitored",       benign);
-    recordScalar("attackersEverQuarantined", attackersQ);
-    recordScalar("benignEverQuarantined",    benignQ);
-    // Collateral isolation rate = benign nodes that were ever quarantined / benign.
-    recordScalar("collateralIsolationRate", benign > 0 ? (double)benignQ / benign : 0.0);
-    recordScalar("attackerContainmentRate", attackers > 0 ? (double)attackersQ / attackers : 0.0);
-    recordScalar("avgAttackerTrustFinal", attackers > 0 ? sumAttackerTrust / attackers : 0.0);
-    recordScalar("avgBenignTrustFinal",   benign > 0 ? sumBenignTrust / benign : 0.0);
+    recordScalar("attackersMonitored",    nAtt);
+    recordScalar("integrityAttackers",    (long)integrityAttackers.size());
+    recordScalar("benignMonitored",       nBen);
+    recordScalar("attackersEverQuarantined", attQ);
+    recordScalar("integrityAttackersQuarantined", intQ);
+    recordScalar("benignEverQuarantined", benQ);
+    recordScalar("benignIsolatedSeconds", benIsoSec);
+    recordScalar("benignLowTrustSeconds", benLowSec);
+    recordScalar("otherInsidersQuarantined", otherInsQ);
+    recordScalar("collateralIsolationRate", nBen > 0 ? (double)benQ / nBen : 0.0);
+    recordScalar("integrityContainmentRate",
+                 integrityAttackers.empty() ? 0.0 : (double)intQ / integrityAttackers.size());
+    recordScalar("meanFirstQuarantineTime", nIsoLat > 0 ? sumIsoLat / nIsoLat : -1.0);
 }
 
 } // namespace veremivndn
