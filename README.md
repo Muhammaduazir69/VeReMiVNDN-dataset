@@ -4,6 +4,12 @@ A labeled dataset and simulation framework for misbehavior detection in
 Vehicular Named Data Networking (VNDN), built on the JubST (Al-Jubail) SUMO
 scenario.
 
+> **Use release [v1.1.0](https://github.com/Muhammaduazir69/VeReMiVNDN-dataset/releases/tag/v1.1.0).**
+> Release v1.0.0 has five known defects that let a detector recognize attackers
+> by entry order rather than behavior; they are listed in
+> [docs/v1.1/ERRATUM_v1.0.0.md](docs/v1.1/ERRATUM_v1.0.0.md) and fixed in v1.1.0.
+> The v1.1 documentation is in [docs/v1.1/](docs/v1.1/README.md).
+
 This repository accompanies the IEEE Access article:
 
 > B. G. Aldahlan and M. Uzair, "VeReMiVNDN: A Dataset for Misbehavior Detection
