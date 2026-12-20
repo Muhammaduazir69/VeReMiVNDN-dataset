@@ -16,7 +16,7 @@ its age, not by 10. Ratios are 0 when their denominator is 0.
 | File | Content |
 |---|---|
 | `nodeview.csv.gz` | the rows described below |
-| `nodes.csv` | one line per vehicle: identity, role, entry and exit time, attacker flag, attack window, own requests issued and satisfied |
+| `nodes.csv` | one line per vehicle: identity, role, entry and exit time, attacker flag, configured attack window (`attackStart` = 60, `attackStop` = 240 for every attacker; -1 for honest vehicles), own requests issued and satisfied. The effective window of an attacker is [max(60, entry), min(240, exit)); an attacker that leaves before 60 s or enters at or after 240 s never attacks |
 | `run.sca.gz` | OMNeT++ scalars of the run (attack counters, channel losses, invariant counter) |
 | `run.ini` | run tag, configuration, density, attacker ratio, trace seed, wall time, vehicle count |
 
@@ -36,7 +36,7 @@ of one (density, trace) replay the same trace with the same random seed.
 | `positionX`, `positionY` | position in m; describes a place, excluded from the benchmark |
 | `isAttackerNode` | 1 if the vehicle carries the attack module in this run (whole run) |
 | `isAttack` | 1 if the vehicle is an attacker **and** t lies in its attack window [60, 240) s; this is the label of the benchmark |
-| `attackType`, `attackIntensity` | the attack and its intensity parameter; `None` and 0 otherwise |
+| `attackType`, `attackIntensity` | per row: the attack and its intensity while the vehicle is attacking (`isAttack` = 1); `Benign` and 0 in every other row, including an attacker's rows outside its window. In `nodes.csv` the attack type of an honest vehicle is empty (null) |
 | `attackersInRange`, `attackTypesInRange` | number and types of attackers within radio range of this vehicle at t (ground truth for neighbor-side tasks) |
 
 Attackers are chosen by `hash(index, trace, 101) < ratio`, so the 5 % set is
@@ -53,7 +53,7 @@ depend on entry order (defect F1 of v1.0.0).
 | `packetDropRate` | packets the forwarder discarded over NDN packets received |
 | `avgHopCount` | mean hop count carried by received Interests |
 | `interestDataRatio` | Interests received over Data received |
-| `nackRate` | NACKs received per second |
+| `nackRate` | NACKs received per second. **Zero in every row of v1.1**: the forwarder returns a NACK only to its local application, never over the air |
 | `avgRTT`, `jitter` | mean and standard deviation, in s, of the round-trip time of the vehicle's own satisfied requests |
 
 ### NDN tables (15)
@@ -77,7 +77,7 @@ depend on entry order (defect F1 of v1.0.0).
 | `avgTrustScore`, `minTrustScore`, `maxTrustScore`, `trustVariance` | per sender, the share of its Data that verified; then mean, minimum, maximum and variance over senders |
 | `signatureVerificationRate`, `signatureFailureRate` | received Data that verified, and its complement |
 | `unsignedDataRatio` | received Data that carried no signature |
-| `lowTrustPacketRatio` | received Data whose trust score was below 0.5 |
+| `lowTrustPacketRatio` | received Data whose trust score was below 0.5. **Zero in every row of v1.1**: none of the eight attacks marks Data with a low trust score. Kept for column compatibility with v1.0.0 |
 
 ### Temporal (10)
 | Column | Meaning |
@@ -139,3 +139,16 @@ announcement mix).
 `density`, `ratio` and `seed` added; `nodes.parquet` does the same for the
 manifests; `runs.csv` lists one line per run with rows, attacker rows, wall time
 and vehicle count. `validation.csv` holds the gate results of every run.
+
+### Weak-effect runs
+
+Gate G2 with the harm route as fixed before the campaign is `G2_pass_original` in
+`validation.csv`:
+both contrasts clear max(0.70, replicate null), or honest consumers accepted at
+least 50 forged, stale or replayed Data (`harmPassOriginal`). 349 of the 360
+attack runs pass it. The other 11 are sparse Selective Forwarding runs (low
+density, or 5% attackers at medium density) whose only evidence is the Data the
+attacker dropped (`G3_grayHoleDropped`, counted at the attacker). They pass the
+extended rule `G2_pass_contrast` but should be left out, or reported separately,
+by users who need every attack run to show a measured effect on honest vehicles.
+`ratio` in `runs.csv` and in the tables is in percent (0, 5, 10, 20).
